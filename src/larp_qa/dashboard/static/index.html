@@ -66,6 +66,20 @@
         </select>
         <code id="cp-preset-env"></code>
       </div>
+      <div class="bar" id="bm-pose-bar">
+        <span id="bm-pose-summary" class="pill">Pose: detached</span>
+        <button id="bm-pose-refresh">Refresh Pose</button>
+      </div>
+      <div class="bar">
+        <input id="bm-x" placeholder="X" size="6" />
+        <input id="bm-y" placeholder="Y" size="6" />
+        <input id="bm-z" placeholder="Z" size="6" />
+        <input id="bm-yaw" placeholder="Yaw" size="5" />
+        <input id="bm-tod" placeholder="HH:MM" size="5" />
+        <label><input type="checkbox" id="bm-freeze" /> Freeze</label>
+        <input id="bm-weather" placeholder="Weather" size="10" />
+        <button id="bm-apply-btn" disabled>Apply Tier-2</button>
+      </div>
       <pre id="copilot-out">Loading Co-Pilot status &amp; fixtures...</pre>
     </section>
     <section id="tab-passes" class="panel">

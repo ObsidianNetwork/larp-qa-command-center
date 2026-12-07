@@ -264,6 +264,8 @@ def make_server(
                 with state_lock:
                     st_copy = dict(copilot_state)
                 self._send_json(HTTPStatus.OK, {"ok": True, "status": st_copy})
+            elif p == "/api/copilot/pose":
+                self._send_json(HTTPStatus.OK, {"ok": True, "pose": copilot.read_bench_pose()})
             elif p == "/api/copilot/waypoints":
                 self._send_json(HTTPStatus.OK, copilot.waypoint_list(croot))
             elif p == "/api/fixtures":
@@ -389,6 +391,26 @@ def make_server(
                     return
                 try:
                     res = copilot.trigger_passes_now(target_cap)
+                    self._send_json(HTTPStatus.OK, res)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/copilot/bench-mod":
+                sub = str(body.get("scene") or "_live").strip()
+                if not sub or not copilot._SCENE_RE.match(sub):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid scene/target"})
+                    return
+                target_dir = (croot / sub).resolve()
+                if not target_dir.is_relative_to(croot) or target_dir == croot:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "target outside copilot_dir"})
+                    return
+                try:
+                    res = copilot.write_bench_mod_ini(
+                        target_dir,
+                        teleport=body.get("teleport"),
+                        time_of_day=body.get("time_of_day"),
+                        freeze_time=body.get("freeze_time"),
+                        weather=body.get("weather"),
+                    )
                     self._send_json(HTTPStatus.OK, res)
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})

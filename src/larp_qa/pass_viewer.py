@@ -82,11 +82,11 @@ def _decode_raw_array(
 ) -> Any:
     import numpy as np  # noqa: PLC0415
 
-    if mode in ("raw", "tonemap") and dxgi_format in (28, 29, 87, 91) and len(data) >= height * width * 4:
+    if mode in ("raw", "tonemap") and dxgi_format in (27, 28, 29, 87, 90, 91) and len(data) >= height * width * 4:
         stride = row_pitch if (row_pitch >= width * 4 and len(data) >= height * row_pitch) else width * 4
         raw = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, : width * 4]
         rgba = raw.reshape((height, width, 4))
-        rgb = rgba[:, :, [2, 1, 0]] if dxgi_format in (87, 91) else rgba[:, :, :3]
+        rgb = rgba[:, :, [2, 1, 0]] if dxgi_format in (87, 90, 91) else rgba[:, :, :3]
         return np.clip(rgb.astype(np.float32) * float(stretch), 0.0, 255.0).astype(np.uint8)
 
     if mode in ("raw", "tonemap") and dxgi_format == 24 and len(data) >= height * width * 4:

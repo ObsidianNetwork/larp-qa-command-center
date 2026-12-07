@@ -589,6 +589,140 @@ class TestLarpQaStandalone(unittest.TestCase):
             self.assertLess(files.index("frame-4096.png"), files.index("frame-8.png"))
             self.assertLess(files.index("frame-64.png"), files.index("frame-8.png"))
 
+    def test_v023_dxgi27_90_bench_ctrl_v2_and_tier2_routes(self) -> None:
+        import struct
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. DXGI_27 (R8G8B8A8_TYPELESS) & DXGI_90 (B8G8R8A8_TYPELESS) RGB decode
+            def write_prb1(p: Path, w: int, h: int, fmt: int, pitch: int, payload: bytes) -> None:
+                p.write_bytes(b"PRB1" + struct.pack("<IIIII", w, h, fmt, pitch, 24) + payload)
+
+            p27 = root / "albedo27.prb1"
+            write_prb1(p27, 8, 8, 27, 32, np.tile(np.array([180, 90, 30, 255], dtype=np.uint8), (8, 8, 1)).tobytes())
+            p90 = root / "bgra90.prb1"
+            write_prb1(p90, 8, 8, 90, 32, np.tile(np.array([30, 90, 180, 255], dtype=np.uint8), (8, 8, 1)).tobytes())
+            with Image.open(pass_viewer.decode_buffer_to_png(p27, mode="raw")) as im27:
+                self.assertEqual(im27.getpixel((0, 0)), (180, 90, 30))
+            with Image.open(pass_viewer.decode_buffer_to_png(p90, mode="raw")) as im90:
+                self.assertEqual(im90.getpixel((0, 0)), (180, 90, 30))
+
+            # 2. BenchCtrlV2 seqlock unpack (odd-seq retry + offsets_verified + orbit_detected)
+            def pack_v2(pose_seq: int, status_flags: int, cam_kind: int) -> bytes:
+                return struct.pack(
+                    copilot._BENCH_V2_FMT,
+                    copilot.BENCH_CTRL_MAGIC, 2, 77, status_flags, 3, 3,
+                    0x7FF600000000, 120, 4500, 999,
+                    1.0, 0.0, 0.0, 0.0,   # cam_right
+                    0.0, 0.0, 1.0, 0.0,   # cam_up
+                    0.0, -1.0, 0.0, 0.0,  # cam_back -> forward = (0, +1, 0) => yaw=+90 deg, pitch=0
+                    10.0, 20.0, 5.0, 1.0, # cam_pos
+                    0.1, 5000.0, 60.0, 1.7778, # cam_persp
+                    1024, 4096, 0, 0,     # stream_*
+                    pose_seq, 50,         # pose_seq, poll_interval_ms
+                    100.5, -200.25, 12.0, 1.5708,  # player_pos
+                    43200.0,              # time_of_day_sec (12:00)
+                    cam_kind,             # dominant_cam_kind
+                )
+
+            snaps = iter([pack_v2(5, 1 << 6, 2), pack_v2(6, 1 << 6, 2), pack_v2(6, 1 << 6, 2)])
+            pose = copilot.read_bench_pose(read_bytes_fn=lambda: next(snaps))
+            self.assertTrue(pose["attached"])
+            self.assertTrue(pose["offsets_verified"])
+            self.assertTrue(pose["orbit_detected"])
+            self.assertEqual(pose["pose_seq"], 6)
+            self.assertAlmostEqual(pose["yaw_deg"], 90.0, places=2)
+            self.assertAlmostEqual(pose["pitch_deg"], 0.0, places=2)
+            self.assertEqual(pose["player_pos"][:3], [100.5, -200.25, 12.0])
+
+            # Non-finite shared-memory floats (NaN/inf) serialize cleanly with allow_nan=False
+            nan_buf = struct.pack(
+                copilot._BENCH_V2_FMT,
+                copilot.BENCH_CTRL_MAGIC, 2, 78, 0, 0, 0,
+                0x7FF600000000, 1, 100, 1,
+                float("nan"), 0.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                float("nan"), float("inf"), 0.0, 0.0,
+                float("inf"), 0.0, 0.0, 1.0,
+                0.1, 5000.0, 60.0, 1.7778,
+                0, 0, 0, 0,
+                8, 50,
+                float("nan"), float("-inf"), 0.0, float("nan"),
+                float("nan"),
+                1,
+            )
+            nan_pose = copilot.parse_bench_ctrl_v2(nan_buf)
+            self.assertTrue(nan_pose["attached"])
+            self.assertIsNone(nan_pose["player_pos"][0])
+            self.assertIsNone(nan_pose["yaw_deg"])
+            self.assertIsNone(nan_pose["pitch_deg"])
+            self.assertIsNone(nan_pose["time_of_day_sec"])
+            self.assertTrue(json.dumps(nan_pose, allow_nan=False))
+
+            # 3. bench_mod.ini atomic monotonic seq + bounds/allowlist rejection
+            bm_dir = root / "bm"
+            r1 = copilot.write_bench_mod_ini(bm_dir, teleport=[10.0, -20.0, 5.5, 90.0], time_of_day="14:30", freeze_time=True, weather="EXTRASUNNY")
+            self.assertEqual(r1["seq"], 1)
+            r2 = copilot.write_bench_mod_ini(bm_dir, weather="CLEAR")
+            self.assertEqual(r2["seq"], 2)
+            for bad_kw in (
+                {"teleport": [25000.0, 0.0, 0.0, 0.0]},
+                {"teleport": [float("nan"), 0.0, 0.0, 0.0]},
+                {"time_of_day": "25:00"},
+                {"weather": "SUNNY; rm -rf"},
+                {"freeze_time": "yes"},
+            ):
+                with self.assertRaises(ValueError):
+                    copilot.write_bench_mod_ini(bm_dir, **bad_kw)
+
+            # 4. Waypoint CRUD (save, list, delete)
+            croot = root / "copilot"
+            copilot.save_waypoint("wp-a", croot, cam_pos=[1.0, 2.0, 3.0], yaw_deg=45.0)
+            self.assertEqual(copilot.list_waypoints(croot)["count"], 1)
+            self.assertTrue(copilot.delete_waypoint("wp-a", croot)["deleted"])
+            self.assertEqual(copilot.list_waypoints(croot)["count"], 0)
+
+            # 5. Dashboard GET /api/copilot/pose & POST /api/copilot/bench-mod (200, 400, 403)
+            srv = dash_server.make_server(root, copilot_dir=croot, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/copilot/pose", timeout=5) as rp:
+                    self.assertTrue(json.loads(rp.read().decode("utf-8"))["ok"])
+                req_ok = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/copilot/bench-mod",
+                    data=json.dumps({"scene": "pier", "time_of_day": "12:00", "freeze_time": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ok, timeout=5) as rbm:
+                    self.assertEqual(json.loads(rbm.read().decode("utf-8"))["seq"], 1)
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/copilot/bench-mod",
+                    data=json.dumps({"scene": "pier", "teleport": [99999.0, 0.0, 0.0, 0.0]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_400:
+                    urllib.request.urlopen(req_bad, timeout=5)
+                self.assertEqual(ctx_400.exception.code, 400)
+                req_xorig = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/copilot/bench-mod",
+                    data=json.dumps({"scene": "pier", "weather": "CLEAR"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": "https://evil.example.com"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_403:
+                    urllib.request.urlopen(req_xorig, timeout=5)
+                self.assertEqual(ctx_403.exception.code, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

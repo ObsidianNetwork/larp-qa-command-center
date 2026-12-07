@@ -21,7 +21,9 @@ from pathlib import Path
 import re
 import shutil
 import statistics as st
+import struct
 import subprocess
+import threading
 import time
 from typing import Any, Callable
 
@@ -525,3 +527,225 @@ def trigger_passes_now(capture_dir: str | Path) -> dict[str, Any]:
     trig = cdir / "passes_now"
     trig.write_text(_utc_now() + "\n", encoding="utf-8", newline="\n")
     return {"ok": True, "path": str(trig), "timestamp_utc": _utc_now()}
+
+
+BENCH_CTRL_MAPPING = "Local\\LarpBenchCtrlV1"
+BENCH_CTRL_MAGIC = 0x4C424331
+BENCH_CTRL_SIZE = 4096
+_BENCH_V2_FMT = "<IIIIIIQIIQ4f4f4f4f4fQQIIII4ffI"
+_BENCH_V2_SIZE = struct.calcsize(_BENCH_V2_FMT)  # 0xB8 (184 bytes)
+_FLAG_OFFSETS_VERIFIED = 1 << 6
+_TIME_HHMM_RE = re.compile(r"^(\d{2}):(\d{2})$")
+_WEATHER_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_SEQ_LINE_RE = re.compile(r"^\s*seq\s*=\s*(\d+)\s*$", re.IGNORECASE)
+
+
+def _safe_float(val: Any, digits: int = 4) -> float | None:
+    f = float(val)
+    return round(f, digits) if math.isfinite(f) else None
+
+
+def parse_bench_ctrl_v2(raw: bytes) -> dict[str, Any]:
+    """Unpack a `BenchCtrlV2` (`0xB8` byte) snapshot into a clean JSON-ready dict."""
+    if len(raw) < _BENCH_V2_SIZE:
+        return {"attached": False, "error": "buffer too short"}
+    vals = struct.unpack_from(_BENCH_V2_FMT, raw, 0)
+    magic, version, heartbeat, status_flags, ini_seq, applied_seq = vals[0:6]
+    if magic != BENCH_CTRL_MAGIC:
+        return {"attached": False, "error": f"invalid magic: 0x{magic:08x}"}
+    main_base, game_tick_count, engine_time_ms, frame_index = vals[6:10]
+    cam_right = [_safe_float(x, 5) for x in vals[10:14]]
+    cam_up = [_safe_float(x, 5) for x in vals[14:18]]
+    cam_back = [_safe_float(x, 5) for x in vals[18:22]]
+    cam_pos = [_safe_float(x, 4) for x in vals[22:26]]
+    cam_persp = [_safe_float(x, 4) for x in vals[26:30]]
+    stream_used, stream_budget, stream_starved, _pad = vals[30:34]
+    pose_seq, poll_interval_ms = vals[34:36]
+    player_pos = [_safe_float(x, 4) for x in vals[36:40]]
+    time_of_day_sec = _safe_float(vals[40], 2)
+    dominant_cam_kind = int(vals[41])
+
+    fx, fy, fz = -float(vals[18]), -float(vals[19]), -float(vals[20])
+    if all(math.isfinite(c) for c in (fx, fy, fz)):
+        yaw_deg = _safe_float(math.degrees(math.atan2(fy, fx)), 3) if (fx != 0.0 or fy != 0.0) else 0.0
+        pitch_deg = _safe_float(math.degrees(math.atan2(fz, math.hypot(fx, fy))), 3) if (fx != 0.0 or fy != 0.0 or fz != 0.0) else 0.0
+    else:
+        yaw_deg = None
+        pitch_deg = None
+
+    return {
+        "attached": True,
+        "magic": magic,
+        "version": int(version),
+        "heartbeat": int(heartbeat),
+        "status_flags": int(status_flags),
+        "offsets_verified": bool(status_flags & _FLAG_OFFSETS_VERIFIED),
+        "ini_seq": int(ini_seq),
+        "applied_seq": int(applied_seq),
+        "main_base": int(main_base),
+        "game_tick_count": int(game_tick_count),
+        "engine_time_ms": int(engine_time_ms),
+        "frame_index": int(frame_index),
+        "cam_right": cam_right,
+        "cam_up": cam_up,
+        "cam_back": cam_back,
+        "cam_pos": cam_pos,
+        "cam_persp": cam_persp,
+        "yaw_deg": yaw_deg,
+        "pitch_deg": pitch_deg,
+        "stream_used_bytes": int(stream_used),
+        "stream_budget_bytes": int(stream_budget),
+        "stream_starved": int(stream_starved),
+        "pose_seq": int(pose_seq),
+        "poll_interval_ms": int(poll_interval_ms),
+        "player_pos": player_pos,
+        "time_of_day_sec": time_of_day_sec,
+        "dominant_cam_kind": dominant_cam_kind,
+        "orbit_detected": dominant_cam_kind == 2,
+    }
+
+
+def read_bench_pose(
+    *,
+    mapping_name: str = BENCH_CTRL_MAPPING,
+    max_retries: int = 10,
+    read_bytes_fn: Callable[[], bytes | None] | None = None,
+) -> dict[str, Any]:
+    """Read-only seqlock snapshot of `Local\\LarpBenchCtrlV1` (`BenchCtrlV2`, `4096` B)."""
+    if read_bytes_fn is not None:
+        for _ in range(max(1, int(max_retries))):
+            snap = read_bytes_fn()
+            if snap is None or len(snap) < _BENCH_V2_SIZE:
+                return {"attached": False}
+            seq1 = struct.unpack_from("<I", snap, 0x98)[0]
+            if seq1 & 1:
+                continue
+            snap2 = read_bytes_fn()
+            if snap2 is None or len(snap2) < _BENCH_V2_SIZE:
+                return {"attached": False}
+            seq2 = struct.unpack_from("<I", snap2, 0x98)[0]
+            if seq1 == seq2:
+                return parse_bench_ctrl_v2(snap)
+        return {"attached": False, "error": "seqlock contention"}
+
+    if os.name != "nt":
+        return {"attached": False}
+
+    FILE_MAP_READ = 0x0004
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.OpenFileMappingW.restype = wintypes.HANDLE
+    kernel32.MapViewOfFile.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t]
+    kernel32.MapViewOfFile.restype = ctypes.c_void_p
+    kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+    kernel32.UnmapViewOfFile.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenFileMappingW(FILE_MAP_READ, False, mapping_name)
+    if not handle:
+        return {"attached": False}
+    view = kernel32.MapViewOfFile(handle, FILE_MAP_READ, 0, 0, BENCH_CTRL_SIZE)
+    if not view:
+        kernel32.CloseHandle(handle)
+        return {"attached": False}
+    try:
+        for _ in range(max(1, int(max_retries))):
+            seq1 = struct.unpack_from("<I", ctypes.string_at(view + 0x98, 4), 0)[0]
+            if seq1 & 1:
+                continue
+            raw = ctypes.string_at(view, _BENCH_V2_SIZE)
+            seq2 = struct.unpack_from("<I", ctypes.string_at(view + 0x98, 4), 0)[0]
+            if seq1 == seq2:
+                return parse_bench_ctrl_v2(raw)
+        return {"attached": False, "error": "seqlock contention"}
+    finally:
+        kernel32.UnmapViewOfFile(view)
+        kernel32.CloseHandle(handle)
+
+
+def write_bench_mod_ini(
+    data_dir: str | Path,
+    *,
+    teleport: list[float] | tuple[float, float, float, float] | None = None,
+    time_of_day: str | None = None,
+    freeze_time: bool | None = None,
+    weather: str | None = None,
+) -> dict[str, Any]:
+    """Atomically write validated Tier-2 directives to `<data_dir>/bench_mod.ini` with monotonic `seq`."""
+    lines_kv: dict[str, str] = {}
+    if teleport is not None:
+        if not isinstance(teleport, (list, tuple)) or len(teleport) != 4:
+            raise ValueError("teleport must be [x, y, z, yaw]")
+        nums = [float(v) for v in teleport]
+        if not all(math.isfinite(v) for v in nums):
+            raise ValueError("teleport coordinates must be finite")
+        x, y, z, yaw = nums
+        if not (-20000.0 <= x <= 20000.0 and -20000.0 <= y <= 20000.0 and -20000.0 <= z <= 20000.0):
+            raise ValueError("teleport x/y/z out of bounds [-20000, 20000]")
+        lines_kv["teleport"] = f"{x:.4f},{y:.4f},{z:.4f},{yaw:.3f}"
+
+    if time_of_day is not None:
+        tod = str(time_of_day).strip()
+        m = _TIME_HHMM_RE.match(tod)
+        if not m or not (0 <= int(m.group(1)) <= 23 and 0 <= int(m.group(2)) <= 59):
+            raise ValueError(f"invalid time_of_day (expected HH:MM 00:00..23:59): {time_of_day!r}")
+        lines_kv["time_of_day"] = tod
+
+    if freeze_time is not None:
+        if not isinstance(freeze_time, bool):
+            raise ValueError("freeze_time must be a boolean")
+        lines_kv["freeze_time"] = "on" if freeze_time else "off"
+
+    if weather is not None:
+        w = str(weather).strip()
+        if not _WEATHER_RE.match(w):
+            raise ValueError(f"invalid weather token: {weather!r}")
+        lines_kv["weather"] = w
+
+    if not lines_kv:
+        raise ValueError("at least one bench_mod.ini directive is required")
+
+    ddir = Path(data_dir)
+    ddir.mkdir(parents=True, exist_ok=True)
+    ini_path = ddir / "bench_mod.ini"
+    prev_seq = 0
+    if ini_path.is_file():
+        try:
+            for ln in ini_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                m = _SEQ_LINE_RE.match(ln)
+                if m:
+                    prev_seq = max(prev_seq, int(m.group(1)))
+        except OSError:
+            pass
+    next_seq = prev_seq + 1
+    out_lines = [f"seq = {next_seq}"] + [f"{k} = {v}" for k, v in sorted(lines_kv.items())]
+    tmp_path = ddir / f".bench_mod.ini.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp_path, ini_path)
+    return {"ok": True, "path": str(ini_path), "seq": next_seq, "directives": lines_kv}
+
+
+def save_waypoint(name: str, copilot_root: str | Path, **kwargs: Any) -> dict[str, Any]:
+    """Alias for `waypoint_save`."""
+    return waypoint_save(name, copilot_root, **kwargs)
+
+
+def list_waypoints(copilot_root: str | Path) -> dict[str, Any]:
+    """Alias for `waypoint_list`."""
+    return waypoint_list(copilot_root)
+
+
+def delete_waypoint(name: str, copilot_root: str | Path) -> dict[str, Any]:
+    """Delete a validated waypoint JSON under `<copilot_root>/waypoints/<name>.json`."""
+    clean = name.strip()
+    if not clean or not _SCENE_RE.match(clean):
+        raise ValueError(f"invalid waypoint name: {name!r}")
+    wroot = (Path(copilot_root).resolve() / "waypoints").resolve()
+    target = (wroot / f"{clean}.json").resolve()
+    if not target.is_relative_to(wroot) or target.parent != wroot:
+        raise ValueError(f"waypoint path escapes waypoints root: {target}")
+    existed = target.is_file()
+    if existed:
+        target.unlink()
+    return {"ok": True, "name": clean, "deleted": existed}

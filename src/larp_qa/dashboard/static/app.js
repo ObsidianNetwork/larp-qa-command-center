@@ -209,15 +209,30 @@ document.getElementById("pass-stretch")?.addEventListener("input", updatePassIma
 document.getElementById("pass-refresh-btn")?.addEventListener("click", refreshAll);
 
 async function refreshCopilot() {
-  const [cRes, fRes, wRes] = await Promise.all([
+  const [cRes, fRes, wRes, pRes] = await Promise.all([
     fetch("/api/copilot/status"),
     fetch("/api/fixtures"),
     fetch("/api/copilot/waypoints"),
+    fetch("/api/copilot/pose"),
   ]);
-  const [cJson, fJson, wJson] = await Promise.all([cRes.json(), fRes.json(), wRes.json()]);
-  document.getElementById("copilot-out").textContent = JSON.stringify({ status: cJson.status, waypoints: wJson, fixtures: fJson }, null, 2);
+  const [cJson, fJson, wJson, pJson] = await Promise.all([cRes.json(), fRes.json(), wRes.json(), pRes.json()]);
+  const pose = pJson.pose || { attached: false };
+  document.getElementById("copilot-out").textContent = JSON.stringify({ status: cJson.status, pose, waypoints: wJson, fixtures: fJson }, null, 2);
   const cd = document.getElementById("cp-countdown");
   if (cd) cd.textContent = cJson.status?.busy ? "capturing..." : "idle";
+  const ps = document.getElementById("bm-pose-summary");
+  if (ps) {
+    if (pose.attached) {
+      const pp = pose.player_pos || [0, 0, 0, 0];
+      const orbitTag = pose.orbit_detected ? " | ORBIT" : "";
+      const verTag = pose.offsets_verified ? "verified" : "unverified";
+      ps.textContent = `Pose: (${pp[0]}, ${pp[1]}, ${pp[2]}) yaw=${pose.yaw_deg} pitch=${pose.pitch_deg} [${verTag}${orbitTag}]`;
+    } else {
+      ps.textContent = "Pose: detached (Tier-2 disabled)";
+    }
+  }
+  const bmBtn = document.getElementById("bm-apply-btn");
+  if (bmBtn) bmBtn.disabled = !(pose.attached && pose.offsets_verified === true);
 }
 
 document.getElementById("cp-capture-btn")?.addEventListener("click", async () => {
@@ -278,6 +293,31 @@ document.getElementById("lc-apply-btn")?.addEventListener("click", async () => {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ scene, settings }),
+  });
+  await refreshCopilot();
+});
+
+document.getElementById("bm-pose-refresh")?.addEventListener("click", refreshCopilot);
+document.getElementById("bm-apply-btn")?.addEventListener("click", async () => {
+  const scene = document.getElementById("cp-scene").value.trim() || "_live";
+  const payload = { scene };
+  const xStr = document.getElementById("bm-x")?.value.trim();
+  const yStr = document.getElementById("bm-y")?.value.trim();
+  const zStr = document.getElementById("bm-z")?.value.trim();
+  const yawStr = document.getElementById("bm-yaw")?.value.trim();
+  if (xStr && yStr && zStr) {
+    payload.teleport = [Number(xStr), Number(yStr), Number(zStr), Number(yawStr || "0")];
+  }
+  const tod = document.getElementById("bm-tod")?.value.trim();
+  if (tod) payload.time_of_day = tod;
+  const freezeEl = document.getElementById("bm-freeze");
+  if (freezeEl) payload.freeze_time = Boolean(freezeEl.checked);
+  const weather = document.getElementById("bm-weather")?.value.trim();
+  if (weather) payload.weather = weather;
+  await fetch("/api/copilot/bench-mod", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
   });
   await refreshCopilot();
 });
