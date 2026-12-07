@@ -749,3 +749,275 @@ def delete_waypoint(name: str, copilot_root: str | Path) -> dict[str, Any]:
     if existed:
         target.unlink()
     return {"ok": True, "name": clean, "deleted": existed}
+
+
+DEFAULT_4_SCENES: tuple[dict[str, str], ...] = (
+    {"name": "sunlit-noon", "time_of_day": "12:00", "weather": "clear"},
+    {"name": "golden-dusk", "time_of_day": "18:30", "weather": "overcast"},
+    {"name": "night-clear", "time_of_day": "22:30", "weather": "clear"},
+    {"name": "storm-rain", "time_of_day": "15:00", "weather": "rain"},
+)
+
+
+def _vec3_finite(vec: Any) -> tuple[float, float, float] | None:
+    if not isinstance(vec, (list, tuple)) or len(vec) < 3:
+        return None
+    try:
+        vals = (float(vec[0]), float(vec[1]), float(vec[2]))
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    return vals
+
+
+def _vec3_unit_dot(a: Any, b: Any) -> float | None:
+    va = _vec3_finite(a)
+    vb = _vec3_finite(b)
+    if va is None or vb is None:
+        return None
+    na = math.sqrt(va[0] * va[0] + va[1] * va[1] + va[2] * va[2])
+    nb = math.sqrt(vb[0] * vb[0] + vb[1] * vb[1] + vb[2] * vb[2])
+    if na <= 1e-12 or nb <= 1e-12:
+        return None
+    dot = (va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2]) / (na * nb)
+    return _safe_float(max(-1.0, min(1.0, dot)), 6)
+
+
+def compute_pose_delta(ref_pose: dict[str, Any], cur_pose: dict[str, Any]) -> dict[str, Any]:
+    """Compute finite-guarded orientation/position drift and idle-orbit detection between two poses."""
+    dot_back = _vec3_unit_dot(ref_pose.get("cam_back"), cur_pose.get("cam_back"))
+    dot_up = _vec3_unit_dot(ref_pose.get("cam_up"), cur_pose.get("cam_up"))
+    p_ref = _vec3_finite(ref_pose.get("cam_pos")) or _vec3_finite(ref_pose.get("player_pos"))
+    p_cur = _vec3_finite(cur_pose.get("cam_pos")) or _vec3_finite(cur_pose.get("player_pos"))
+    pos_err_m: float | None = None
+    if p_ref is not None and p_cur is not None:
+        dx, dy, dz = p_cur[0] - p_ref[0], p_cur[1] - p_ref[1], p_cur[2] - p_ref[2]
+        pos_err_m = _safe_float(math.sqrt(dx * dx + dy * dy + dz * dz), 4)
+    orbit_detected = cur_pose.get("dominant_cam_kind") == 2
+    pose_matched = (
+        not orbit_detected
+        and dot_back is not None
+        and dot_back >= 0.9995
+        and (pos_err_m is None or pos_err_m <= 1.5)
+    )
+    return {
+        "dot_back": dot_back,
+        "dot_up": dot_up,
+        "pos_err_m": pos_err_m,
+        "orbit_detected": orbit_detected,
+        "pose_matched": pose_matched,
+    }
+
+
+def generate_anti_orbit_script(
+    out_path: str | Path,
+    *,
+    press_a_times: tuple[float, ...] | list[float] = (25, 35, 45, 55, 65),
+    keepalive_start_s: float = 75.0,
+    keepalive_end_s: float = 480.0,
+    interval_s: float = 6.0,
+) -> Path:
+    """Write a UTF-8 `LARP_INPUT_SCRIPT` with boot `press A` steps and zero-net right-stick anti-orbit pulses."""
+    if interval_s <= 0 or keepalive_end_s < keepalive_start_s:
+        raise ValueError("invalid keepalive interval/range")
+    lines: list[str] = []
+    for t in press_a_times:
+        lines.append(f"{float(t):.2f} press A 250")
+    t = float(keepalive_start_s)
+    end = float(keepalive_end_s)
+    step = float(interval_s)
+    while t <= end + 1e-9:
+        lines.append(f"{t:.2f} stick r 0.02 0.0")
+        lines.append(f"{t + 0.04:.2f} stick r -0.02 0.0")
+        lines.append(f"{t + 0.08:.2f} stick r 0 0")
+        t += step
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return dst
+
+
+def run_tier2_4scene_batch(
+    scene_prefix: str,
+    data_dir: str | Path,
+    copilot_dir: str | Path,
+    *,
+    scenes: tuple[dict[str, str], ...] | list[dict[str, str]] = DEFAULT_4_SCENES,
+    settle_s: float = 15.0,
+    capture_s: float = 15.0,
+    idle_orbit_guard: bool = True,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    read_pose_fn: Callable[[], dict[str, Any]] = read_bench_pose,
+    find_proc_fn: Callable[[int | None], dict[str, Any] | None] = find_running_larp,
+    presentmon_exe_fn: Callable[[], Path | None] = _find_presentmon_exe,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Run a deterministic Tier-2 multi-scene batch with settle tracking, PresentMon, and 2 Hz idle-orbit guard."""
+    clean_prefix = scene_prefix.strip()
+    if not clean_prefix or not _SCENE_RE.match(clean_prefix):
+        raise ValueError(f"invalid scene_prefix: {scene_prefix!r}")
+    settle_f = float(settle_s)
+    capture_f = float(capture_s)
+    if not (math.isfinite(settle_f) and 1.0 <= settle_f <= 120.0):
+        raise ValueError(f"settle_s out of bounds [1..120]: {settle_s}")
+    if not (math.isfinite(capture_f) and 3.0 <= capture_f <= 120.0):
+        raise ValueError(f"capture_s out of bounds [3..120]: {capture_s}")
+
+    croot = Path(copilot_dir).resolve()
+    out_dir = (croot / clean_prefix).resolve()
+    if not out_dir.is_relative_to(croot) or out_dir == croot:
+        raise ValueError(f"batch output escapes copilot_dir: {out_dir}")
+
+    init_pose = read_pose_fn()
+    if not init_pose.get("attached") or not init_pose.get("offsets_verified"):
+        return {
+            "ok": False,
+            "scene_prefix": clean_prefix,
+            "error": "BenchCtrlV2 detached or offsets_verified is false",
+            "pose": init_pose,
+        }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = find_proc_fn(None)
+    pm_exe = presentmon_exe_fn()
+    scene_results: list[dict[str, Any]] = []
+
+    def _emit(payload: dict[str, Any]) -> None:
+        if progress_cb is not None:
+            progress_cb(payload)
+
+    for idx, sc in enumerate(scenes):
+        sname = str(sc.get("name") or "").strip()
+        if not sname or not _SCENE_RE.match(sname):
+            raise ValueError(f"invalid scene name in batch: {sname!r}")
+        _emit({"scene_index": idx, "scene_count": len(scenes), "scene_name": sname, "phase": "applying", "pose_matched": None, "orbit_detected": False})
+        ini_res = write_bench_mod_ini(
+            data_dir,
+            time_of_day=sc.get("time_of_day"),
+            freeze_time=True,
+            weather=sc.get("weather"),
+        )
+        target_seq = int(ini_res["seq"])
+
+        applied = False
+        waited = 0.0
+        while waited <= 10.0 + 1e-9:
+            cur_p = read_pose_fn()
+            if int(cur_p.get("applied_seq") or 0) >= target_seq:
+                applied = True
+                break
+            sleep_fn(0.25)
+            waited += 0.25
+
+        _emit({"scene_index": idx, "scene_count": len(scenes), "scene_name": sname, "phase": "settling", "pose_matched": None, "orbit_detected": False})
+        slept = 0.0
+        stream_starved_max = 0
+        while slept < settle_f - 1e-9:
+            dt = min(1.0, settle_f - slept)
+            sleep_fn(dt)
+            slept += dt
+            sp = read_pose_fn()
+            stream_starved_max = max(stream_starved_max, int(sp.get("stream_starved") or 0))
+
+        ref_pose = read_pose_fn()
+        pm_csv = out_dir / f"{sname}_presentmon.csv"
+        pm_proc = None
+        pm_status = "skipped_not_found"
+        if target is not None and pm_exe is not None:
+            pm_cmd = [
+                str(pm_exe),
+                "--process_id", str(target["pid"]),
+                "--timed", str(int(math.ceil(capture_f))),
+                "--output_file", str(pm_csv),
+                "--terminate_after_timed",
+                "--no_console_stats",
+            ]
+            try:
+                pm_proc = popen_fn(pm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+                pm_status = "started"
+            except OSError as exc:
+                pm_status = f"start_failed:{exc}"
+
+        _emit({"scene_index": idx, "scene_count": len(scenes), "scene_name": sname, "phase": "capturing", "pose_matched": True, "orbit_detected": False})
+        min_dot_back: float | None = None
+        max_pos_err_m: float | None = None
+        any_orbit = bool(ref_pose.get("dominant_cam_kind") == 2)
+        all_matched = not any_orbit
+        if idle_orbit_guard:
+            cap_slept = 0.0
+            while cap_slept < capture_f - 1e-9:
+                dt = min(0.5, capture_f - cap_slept)
+                sleep_fn(dt)
+                cap_slept += dt
+                delta = compute_pose_delta(ref_pose, read_pose_fn())
+                if delta["dot_back"] is not None:
+                    min_dot_back = delta["dot_back"] if min_dot_back is None else min(min_dot_back, delta["dot_back"])
+                if delta["pos_err_m"] is not None:
+                    max_pos_err_m = delta["pos_err_m"] if max_pos_err_m is None else max(max_pos_err_m, delta["pos_err_m"])
+                if delta["orbit_detected"]:
+                    any_orbit = True
+                if not delta["pose_matched"]:
+                    all_matched = False
+                _emit({
+                    "scene_index": idx,
+                    "scene_count": len(scenes),
+                    "scene_name": sname,
+                    "phase": "capturing",
+                    "pose_matched": all_matched,
+                    "orbit_detected": any_orbit,
+                })
+        else:
+            sleep_fn(capture_f)
+
+        if pm_proc is not None:
+            try:
+                rc = pm_proc.wait(timeout=max(10.0, capture_f + 10.0))
+                pm_status = f"exited:{rc}"
+            except Exception:
+                pm_proc.terminate()
+                pm_status = "terminated_timeout"
+
+        pm_stats: dict[str, Any] = {"present": False, "frames": 0}
+        if pm_csv.is_file():
+            rows = presentmon.load_presentmon_csv(pm_csv)
+            pm_stats = {"present": True, **presentmon.summarize_rows(rows)}
+
+        scene_results.append({
+            "scene": sname,
+            "time_of_day": sc.get("time_of_day"),
+            "weather": sc.get("weather"),
+            "ini_seq": target_seq,
+            "applied": applied,
+            "settle_s": settle_f,
+            "capture_s": capture_f,
+            "stream_settled": stream_starved_max == 0,
+            "min_dot_back": min_dot_back,
+            "max_pos_err_m": max_pos_err_m,
+            "orbit_detected": any_orbit,
+            "pose_matched": all_matched,
+            "presentmon_status": pm_status,
+            "presentmon_csv": pm_csv.name if pm_csv.is_file() else None,
+            "presentmon": pm_stats,
+        })
+
+    summary = {
+        "ok": True,
+        "schema": 1,
+        "scene_prefix": clean_prefix,
+        "timestamp_utc": _utc_now(),
+        "settle_s": settle_f,
+        "capture_s": capture_f,
+        "idle_orbit_guard": bool(idle_orbit_guard),
+        "scene_count": len(scene_results),
+        "all_pose_matched": all(s["pose_matched"] for s in scene_results),
+        "any_orbit_detected": any(s["orbit_detected"] for s in scene_results),
+        "scenes": scene_results,
+    }
+    sum_path = out_dir / "batch_4scene_summary.json"
+    tmp_path = out_dir / f".batch_4scene_summary.json.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp_path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp_path, sum_path)
+    _emit({"scene_index": len(scenes), "scene_count": len(scenes), "scene_name": "", "phase": "done", "pose_matched": summary["all_pose_matched"], "orbit_detected": summary["any_orbit_detected"]})
+    return summary

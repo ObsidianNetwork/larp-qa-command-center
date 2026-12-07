@@ -723,6 +723,154 @@ class TestLarpQaStandalone(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_v024_pose_delta_anti_orbit_batch_and_route(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. compute_pose_delta: match, orbit, drift, NaN
+            ref = {"cam_back": [0.0, -1.0, 0.0, 0.0], "cam_up": [0.0, 0.0, 1.0, 0.0], "cam_pos": [10.0, 20.0, 5.0, 1.0], "dominant_cam_kind": 1}
+            same = dict(ref)
+            d_ok = copilot.compute_pose_delta(ref, same)
+            self.assertTrue(d_ok["pose_matched"])
+            self.assertFalse(d_ok["orbit_detected"])
+            self.assertAlmostEqual(d_ok["dot_back"], 1.0, places=5)
+            self.assertAlmostEqual(d_ok["pos_err_m"], 0.0, places=4)
+
+            d_orb = copilot.compute_pose_delta(ref, {**ref, "dominant_cam_kind": 2})
+            self.assertTrue(d_orb["orbit_detected"])
+            self.assertFalse(d_orb["pose_matched"])
+
+            d_drift = copilot.compute_pose_delta(ref, {**ref, "cam_pos": [15.0, 20.0, 5.0, 1.0]})
+            self.assertFalse(d_drift["pose_matched"])
+            self.assertGreater(d_drift["pos_err_m"], 4.9)
+
+            d_nan = copilot.compute_pose_delta(ref, {"cam_back": [float("nan"), 0.0, 0.0], "cam_up": [0.0, 0.0, 1.0], "cam_pos": [float("inf"), 0.0, 0.0], "dominant_cam_kind": 1})
+            self.assertIsNone(d_nan["dot_back"])
+            self.assertIsNone(d_nan["pos_err_m"])
+            self.assertFalse(d_nan["pose_matched"])
+            self.assertTrue(json.dumps(d_nan, allow_nan=False))
+
+            # 2. generate_anti_orbit_script
+            script_p = copilot.generate_anti_orbit_script(root / "anti_orbit.txt", press_a_times=(25, 35), keepalive_start_s=75, keepalive_end_s=87, interval_s=6.0)
+            lines = script_p.read_text(encoding="utf-8").splitlines()
+            self.assertIn("25.00 press A 250", lines)
+            self.assertIn("35.00 press A 250", lines)
+            self.assertIn("75.00 stick r 0.02 0.0", lines)
+            self.assertIn("75.04 stick r -0.02 0.0", lines)
+            self.assertIn("75.08 stick r 0 0", lines)
+            self.assertIn("87.00 stick r 0.02 0.0", lines)
+
+            # 3. Mocked run_tier2_4scene_batch (detached guard + full 4-scene run)
+            croot = root / "copilot"
+            ddir = root / "data_iso"
+            ddir.mkdir()
+            res_det = copilot.run_tier2_4scene_batch("b0", ddir, croot, read_pose_fn=lambda: {"attached": False})
+            self.assertFalse(res_det["ok"])
+
+            class FakeBatchPopen:
+                def __init__(self, cmd, **kw):
+                    csv_p = Path(cmd[cmd.index("--output_file") + 1])
+                    rows = ["CPUStartTime,FrameTime,CPUBusy,GPUBusy"]
+                    for i in range(30):
+                        rows.append(f"{i * 20.0:.3f},20.000,6.0,15.0")
+                    csv_p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+            progress_events: list[dict[str, object]] = []
+            seq_state = {"applied": 10}
+            res_batch = copilot.run_tier2_4scene_batch(
+                "w7-batch",
+                ddir,
+                croot,
+                settle_s=15.0,
+                capture_s=15.0,
+                idle_orbit_guard=True,
+                progress_cb=progress_events.append,
+                read_pose_fn=lambda: {**ref, "attached": True, "offsets_verified": True, "applied_seq": seq_state["applied"], "stream_starved": 0},
+                find_proc_fn=lambda pid: {"pid": 4321, "hwnd": 1111, "title": "LARP"},
+                presentmon_exe_fn=lambda: Path("PresentMon.exe"),
+                popen_fn=FakeBatchPopen,
+                sleep_fn=lambda dt: None,
+            )
+            self.assertTrue(res_batch["ok"])
+            self.assertEqual(res_batch["scene_count"], 4)
+            self.assertTrue(res_batch["all_pose_matched"])
+            self.assertFalse(res_batch["any_orbit_detected"])
+            self.assertTrue((croot / "w7-batch" / "batch_4scene_summary.json").is_file())
+            self.assertTrue((croot / "w7-batch" / "sunlit-noon_presentmon.csv").is_file())
+            self.assertGreater(len(progress_events), 4)
+
+            # 4. POST /api/copilot/batch-4scene (403 cross-origin, 400 bad bounds, 409 busy)
+            srv = dash_server.make_server(root, copilot_dir=croot, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 403 cross-origin
+                req_403 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/copilot/batch-4scene",
+                    data=json.dumps({"scene_prefix": "b1"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": "https://evil.example.com"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as c403:
+                    urllib.request.urlopen(req_403, timeout=5)
+                self.assertEqual(c403.exception.code, 403)
+
+                # 400 bad bounds / traversal
+                for bad_body in (
+                    {"scene_prefix": "../escape", "settle_s": 15, "capture_s": 15},
+                    {"scene_prefix": "b1", "settle_s": 0.5, "capture_s": 15},
+                    {"scene_prefix": "b1", "settle_s": 15, "capture_s": 200},
+                ):
+                    req_400 = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/copilot/batch-4scene",
+                        data=json.dumps(bad_body).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as c400:
+                        urllib.request.urlopen(req_400, timeout=5)
+                    self.assertEqual(c400.exception.code, 400)
+
+                # 409 busy when another batch worker holds busy flag
+                gate = threading.Event()
+                orig_batch = copilot.run_tier2_4scene_batch
+                try:
+                    def _slow_batch(*args, **kwargs):
+                        gate.wait(timeout=3.0)
+                        return {"ok": True}
+
+                    copilot.run_tier2_4scene_batch = _slow_batch  # type: ignore[assignment]
+                    req_start = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/copilot/batch-4scene",
+                        data=json.dumps({"scene_prefix": "b-busy", "settle_s": 5, "capture_s": 5}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_start, timeout=5) as r202:
+                        self.assertEqual(r202.status, 202)
+                    req_409 = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/copilot/batch-4scene",
+                        data=json.dumps({"scene_prefix": "b-busy2", "settle_s": 5, "capture_s": 5}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as c409:
+                        urllib.request.urlopen(req_409, timeout=5)
+                    self.assertEqual(c409.exception.code, 409)
+                finally:
+                    gate.set()
+                    copilot.run_tier2_4scene_batch = orig_batch  # type: ignore[assignment]
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

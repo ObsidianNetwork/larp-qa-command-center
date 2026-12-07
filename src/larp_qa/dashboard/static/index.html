@@ -68,6 +68,7 @@
       </div>
       <div class="bar" id="bm-pose-bar">
         <span id="bm-pose-summary" class="pill">Pose: detached</span>
+        <span id="bm-orbit-badge" class="pill">Detached</span>
         <button id="bm-pose-refresh">Refresh Pose</button>
       </div>
       <div class="bar">
@@ -79,6 +80,11 @@
         <label><input type="checkbox" id="bm-freeze" /> Freeze</label>
         <input id="bm-weather" placeholder="Weather" size="10" />
         <button id="bm-apply-btn" disabled>Apply Tier-2</button>
+      </div>
+      <div class="bar">
+        <label>Settle (s): <input id="bm-settle" type="number" min="1" max="120" value="15" size="4" /></label>
+        <label><input type="checkbox" id="bm-orbit-guard" checked /> Idle Orbit Guard</label>
+        <button id="bm-batch-btn" disabled>Run 4-Scene Tier-2 Batch</button>
       </div>
       <pre id="copilot-out">Loading Co-Pilot status &amp; fixtures...</pre>
     </section>

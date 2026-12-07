@@ -232,7 +232,20 @@ async function refreshCopilot() {
     }
   }
   const bmBtn = document.getElementById("bm-apply-btn");
-  if (bmBtn) bmBtn.disabled = !(pose.attached && pose.offsets_verified === true);
+  const tier2Ready = Boolean(pose.attached && pose.offsets_verified === true);
+  if (bmBtn) bmBtn.disabled = !tier2Ready;
+  const batchBtn = document.getElementById("bm-batch-btn");
+  if (batchBtn) batchBtn.disabled = !tier2Ready || Boolean(cJson.status?.busy);
+  const orbitBadge = document.getElementById("bm-orbit-badge");
+  if (orbitBadge) {
+    if (!pose.attached) {
+      orbitBadge.textContent = "Detached";
+    } else if (pose.orbit_detected || cJson.status?.batch_progress?.orbit_detected) {
+      orbitBadge.textContent = "ORBIT DETECTED";
+    } else {
+      orbitBadge.textContent = "Camera Locked";
+    }
+  }
 }
 
 document.getElementById("cp-capture-btn")?.addEventListener("click", async () => {
@@ -320,6 +333,33 @@ document.getElementById("bm-apply-btn")?.addEventListener("click", async () => {
     body: JSON.stringify(payload),
   });
   await refreshCopilot();
+});
+
+document.getElementById("bm-batch-btn")?.addEventListener("click", async () => {
+  const scenePrefix = document.getElementById("cp-scene")?.value.trim() || "tier2-batch";
+  const settleS = Number(document.getElementById("bm-settle")?.value || 15);
+  const orbitGuard = Boolean(document.getElementById("bm-orbit-guard")?.checked);
+  const cd = document.getElementById("cp-countdown");
+  if (cd) cd.textContent = "batch running...";
+  await fetch("/api/copilot/batch-4scene", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ scene_prefix: scenePrefix, settle_s: settleS, capture_s: 15, idle_orbit_guard: orbitGuard }),
+  });
+  await refreshCopilot();
+  const poll = setInterval(async () => {
+    try {
+      const r = await fetch("/api/copilot/status");
+      const j = await r.json();
+      await refreshCopilot();
+      if (!j.status?.busy) {
+        clearInterval(poll);
+        await refreshAll();
+      }
+    } catch {
+      clearInterval(poll);
+    }
+  }, 1500);
 });
 
 async function refreshAll() {

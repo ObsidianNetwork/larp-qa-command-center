@@ -165,7 +165,7 @@ def make_server(
     froot = Path(fixtures_dir).resolve() if fixtures_dir else (root / "fixtures")
     croot = Path(copilot_dir).resolve() if copilot_dir else (root / "copilot")
     state_lock = threading.Lock()
-    copilot_state: dict[str, Any] = {"busy": False, "last_scene": None, "last_result": None}
+    copilot_state: dict[str, Any] = {"busy": False, "last_scene": None, "last_result": None, "batch_progress": None}
 
     def _resolve_run(build: str, run: str) -> Path | None:
         if not build or not run:
@@ -414,6 +414,71 @@ def make_server(
                     self._send_json(HTTPStatus.OK, res)
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/copilot/batch-4scene":
+                prefix = str(body.get("scene_prefix") or body.get("scene") or "").strip()
+                if not prefix or not copilot._SCENE_RE.match(prefix):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid scene_prefix"})
+                    return
+                target_dir = (croot / prefix).resolve()
+                if not target_dir.is_relative_to(croot) or target_dir == croot:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "scene_prefix outside copilot_dir"})
+                    return
+                try:
+                    settle_s = float(body.get("settle_s", 15.0))
+                    capture_s = float(body.get("capture_s", 15.0))
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid settle_s or capture_s"})
+                    return
+                if not (1.0 <= settle_s <= 120.0) or not (3.0 <= capture_s <= 120.0):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "settle_s/capture_s out of bounds"})
+                    return
+                idle_orbit_guard = bool(body.get("idle_orbit_guard", True))
+                raw_data_dir = str(body.get("data_dir") or "").strip()
+                if raw_data_dir:
+                    batch_data_dir = Path(raw_data_dir).resolve()
+                    if not batch_data_dir.is_dir():
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "data_dir does not exist"})
+                        return
+                else:
+                    batch_data_dir = target_dir
+                with state_lock:
+                    if copilot_state["busy"]:
+                        self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "copilot worker already running"})
+                        return
+                    copilot_state["busy"] = True
+                    copilot_state["last_scene"] = prefix
+                    copilot_state["batch_progress"] = {
+                        "scene_index": 0,
+                        "scene_count": len(copilot.DEFAULT_4_SCENES),
+                        "scene_name": "",
+                        "phase": "starting",
+                        "pose_matched": None,
+                        "orbit_detected": False,
+                    }
+
+                def _on_progress(prog: dict[str, Any]) -> None:
+                    with state_lock:
+                        copilot_state["batch_progress"] = dict(prog)
+
+                def _batch_worker() -> None:
+                    try:
+                        res = copilot.run_tier2_4scene_batch(
+                            prefix,
+                            batch_data_dir,
+                            croot,
+                            settle_s=settle_s,
+                            capture_s=capture_s,
+                            idle_orbit_guard=idle_orbit_guard,
+                            progress_cb=_on_progress,
+                        )
+                    except Exception as exc:
+                        res = {"ok": False, "error": str(exc)}
+                    with state_lock:
+                        copilot_state["busy"] = False
+                        copilot_state["last_result"] = res
+
+                threading.Thread(target=_batch_worker, daemon=True).start()
+                self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "started": True, "scene_prefix": prefix})
             elif p == "/api/fixtures/snapshot":
                 name = str(body.get("name") or "").strip()
                 data_dir = str(body.get("data_dir") or "").strip()
