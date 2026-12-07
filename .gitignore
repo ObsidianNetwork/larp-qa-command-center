@@ -15,6 +15,7 @@ build/
 *.dmp
 *.bin
 *.png
+!docs/screenshots/*.png
 *.csv
 *.jsonl
 *.log

@@ -84,6 +84,16 @@ def _write_stretched_png(src_png: Path, dst_png: Path, factor: float) -> bool:
     return dst_png.is_file()
 
 
+def _unwrap_int(val: Any) -> int:
+    """Coerce an int, numeric string, or PowerShell IntPtr dict (`{'value': N}`) into int."""
+    if isinstance(val, dict):
+        val = val.get("value", 0)
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def find_running_larp(pid: int | None = None, *, exe_name: str = "larp.exe") -> dict[str, Any] | None:
     """Locate a visible running `larp.exe` window/PID on Windows without stealing focus."""
     if os.name != "nt":
@@ -91,8 +101,8 @@ def find_running_larp(pid: int | None = None, *, exe_name: str = "larp.exe") -> 
     ps_cmd = [
         "pwsh", "-NoProfile", "-Command",
         f"Get-Process -Name '{Path(exe_name).stem}' -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.MainWindowHandle -ne 0 } | "
-        "Select-Object Id, MainWindowHandle, MainWindowTitle | ConvertTo-Json -Compress",
+        "Where-Object { [int64]$_.MainWindowHandle -ne 0 } | "
+        "Select-Object Id, @{Name='MainWindowHandle';Expression={[int64]$_.MainWindowHandle}}, MainWindowTitle | ConvertTo-Json -Compress",
     ]
     proc = subprocess.run(ps_cmd, capture_output=True, text=True, check=False, creationflags=_CREATE_NO_WINDOW)
     raw = (proc.stdout or "").strip()
@@ -104,8 +114,8 @@ def find_running_larp(pid: int | None = None, *, exe_name: str = "larp.exe") -> 
         return None
     items = data if isinstance(data, list) else [data]
     for it in items:
-        p = int(it.get("Id") or 0)
-        h = int(it.get("MainWindowHandle") or 0)
+        p = _unwrap_int(it.get("Id"))
+        h = _unwrap_int(it.get("MainWindowHandle"))
         if not p or not h:
             continue
         if pid is not None and p != int(pid):
@@ -405,3 +415,108 @@ def fixture_list(fixtures_root: str | Path) -> dict[str, Any]:
                 "ok": f_ok,
             })
     return {"ok": all_ok, "count": len(fixtures), "fixtures": fixtures}
+
+
+LIVE_CTRL_ALLOWLIST = frozenset({
+    "upscaler",
+    "upscaler_mode",
+    "frame_generation",
+    "taa",
+    "reflex",
+    "nvapi_cvv",
+    "aniso_16",
+    "dlss_reactive_mask",
+    "dlss_mip_bias",
+    "rr",
+    "dlss_preset",
+})
+_LIVE_VAL_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+
+
+def waypoint_save(
+    name: str,
+    copilot_root: str | Path,
+    *,
+    cam_pos: list[float] | tuple[float, float, float] | None = None,
+    yaw_deg: float = 0.0,
+    pitch_deg: float = 0.0,
+    fov_deg: float | None = None,
+    time_of_day: str | None = None,
+    fixture: str | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """Save a validated camera/player waypoint JSON under `<copilot_root>/waypoints/<name>.json`."""
+    clean = name.strip()
+    if not clean or not _SCENE_RE.match(clean):
+        raise ValueError(f"invalid waypoint name: {name!r}")
+    wroot = (Path(copilot_root).resolve() / "waypoints").resolve()
+    wroot.mkdir(parents=True, exist_ok=True)
+    target = (wroot / f"{clean}.json").resolve()
+    if not target.is_relative_to(wroot) or target.parent != wroot:
+        raise ValueError(f"waypoint path escapes waypoints root: {target}")
+    pos = [round(float(x), 4) for x in (cam_pos or [0.0, 0.0, 0.0])][:3]
+    if len(pos) != 3:
+        raise ValueError("cam_pos must have 3 coordinates [x, y, z]")
+    rec: dict[str, Any] = {
+        "schema": 1,
+        "name": clean,
+        "timestamp_utc": _utc_now(),
+        "cam_pos": pos,
+        "yaw_deg": round(float(yaw_deg), 3),
+        "pitch_deg": round(float(pitch_deg), 3),
+        "fov_deg": round(float(fov_deg), 2) if fov_deg is not None else None,
+        "time_of_day": str(time_of_day).strip()[:32] if time_of_day is not None else None,
+        "fixture": str(fixture).strip()[:64] if fixture is not None else None,
+        "notes": str(notes).strip()[:200] if notes is not None else None,
+    }
+    target.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return {"ok": True, "path": str(target), "waypoint": rec}
+
+
+def waypoint_list(copilot_root: str | Path) -> dict[str, Any]:
+    """List saved waypoint JSON bookmarks under `<copilot_root>/waypoints/`."""
+    wroot = Path(copilot_root) / "waypoints"
+    items: list[dict[str, Any]] = []
+    if wroot.is_dir():
+        for wf in sorted(wroot.glob("*.json")):
+            try:
+                items.append(json.loads(wf.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                continue
+    return {"ok": True, "count": len(items), "waypoints": items}
+
+
+def write_live_ctrl(data_dir: str | Path, settings: dict[str, Any]) -> dict[str, Any]:
+    """Write allowlisted key=value toggles to `<data_dir>/live_ctrl.ini`."""
+    if not isinstance(settings, dict) or not settings:
+        raise ValueError("settings must be a non-empty dict")
+    clean_items: dict[str, str] = {}
+    for k, v in settings.items():
+        key = str(k).strip().lower()
+        if key not in LIVE_CTRL_ALLOWLIST:
+            raise ValueError(f"disallowed live_ctrl key: {k!r}")
+        if isinstance(v, bool):
+            val = "on" if v else "off"
+        else:
+            val = str(v).strip()
+        if not val or not _LIVE_VAL_RE.match(val):
+            raise ValueError(f"invalid live_ctrl value for {key}: {v!r}")
+        clean_items[key] = val
+    ddir = Path(data_dir)
+    ddir.mkdir(parents=True, exist_ok=True)
+    ini_path = ddir / "live_ctrl.ini"
+    ini_path.write_text(
+        "\n".join(f"{k} = {v}" for k, v in sorted(clean_items.items())) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return {"ok": True, "path": str(ini_path), "settings": clean_items}
+
+
+def trigger_passes_now(capture_dir: str | Path) -> dict[str, Any]:
+    """Write `<capture_dir>/passes_now` trigger file for the `<100 ms` key-buffer tap."""
+    cdir = Path(capture_dir)
+    cdir.mkdir(parents=True, exist_ok=True)
+    trig = cdir / "passes_now"
+    trig.write_text(_utc_now() + "\n", encoding="utf-8", newline="\n")
+    return {"ok": True, "path": str(trig), "timestamp_utc": _utc_now()}

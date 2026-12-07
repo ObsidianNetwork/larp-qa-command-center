@@ -13,12 +13,20 @@ Title-agnostic QA CLI, PresentMon 2.x before/after frame-pacing comparator, visu
 # Opens on http://127.0.0.1:8765 (strict loopback-only; Host + same-origin POST + path-containment guards)
 ```
 
-### 5 Dashboard Tabs
-1. **Builds & Seals** — Discovers sealed `larp-seal.json` builds, SHA-256 verification, `mimalloc` policy, and `shader-replace` counts.
-2. **Before / After Bench** — Displays per-run telemetry and PresentMon `p50`/`p90`/`p99`/`p999`/`ft_max` & `>200ms` stall readouts.
-3. **Visual Gate** — Numeric-sorted, boot-black-filtered Artifact `(A)`/`(B)`/`(C)` scores with a `10x` brightness-stretch toggle.
-4. **Live Co-Pilot** — One-click non-intrusive 15s capture (`--stretch 1|5|10`, `--beep`), preset env helper (`LARP_RR=1`, `LARP_ANISO_16`, toggles-off), SSE live status/countdown, and SHA-256 verified fixture manager.
-5. **Pass Inspector** — Side-by-side raw vs intermediate buffer viewer (`PRB1`/`.raw`/`.png`: `tonemap`, `heatmap`, `depth`, `mv`) with a `1x`–`10x` stretch slider and shader-hash pass metadata table.
+### 5 Dashboard Tabs (`v0.2.1`)
+1. **Builds & Seals** — Discovers sealed `larp-seal.json` builds, SHA-256 verification, `mimalloc` policy, and `shader-replace` counts (mtime-cached).
+2. **Before / After Bench** — Interactive `GET /api/compare` baseline-vs-head PresentMon diff table, copy-paste Markdown PR table, `p50`/`p90`/`p99`/`p999`/`ft_max` badges, and mtime-cached `/api/runs` supporting external `--runs-dir` (`LARP_QA_RUNS_DIR`).
+3. **Visual Gate** — Numeric-sorted, boot-black-filtered Artifact `(A)`/`(B)`/`(C)` scores with live thumbnail gallery and `10x` brightness-stretch toggle.
+4. **Live Co-Pilot** — One-click non-intrusive 15s capture (`--stretch 1|5|10`, `--beep`), preset env helper (`LARP_RR=1`, `LARP_ANISO_16`, toggles-off), Waypoint JSON bookmarks (`/api/copilot/waypoints`), allowlisted `live_ctrl.ini` writer (`/api/copilot/live-ctrl`), `<100 ms` `passes_now` trigger (`/api/copilot/passes-now`), and SHA-256 verified fixture manager.
+5. **Pass Inspector** — Side-by-side raw vs intermediate buffer viewer (`PRB1`/`.raw`/`.png`: `raw`, `tonemap`, `heatmap`, `depth`, `mv`, `r11g11b10` `DXGI_FORMAT_R11G11B10_FLOAT` HDR) with a `1x`–`10x` stretch slider and shader-hash pass metadata table.
+
+## Dashboard Screenshots
+
+*Rendered from synthetic clean-room test patterns and `PRB1` buffers (zero title frames):*
+
+![Before / After Bench Comparison](docs/screenshots/compare-ab.png)
+![Pass Inspector — HDR R11G11B10 Tonemap](docs/screenshots/pass-inspector-hdr.png)
+![Pass Inspector — Motion Vectors](docs/screenshots/pass-inspector-mv.png)
 
 ## CLI Quickstart
 

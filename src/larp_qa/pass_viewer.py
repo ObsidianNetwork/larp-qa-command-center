@@ -16,7 +16,37 @@ from pathlib import Path
 import struct
 from typing import Any
 
-VALID_MODES = frozenset({"raw", "tonemap", "heatmap", "depth", "mv"})
+VALID_MODES = frozenset({"raw", "tonemap", "heatmap", "depth", "mv", "r11g11b10"})
+DXGI_FORMAT_R11G11B10_FLOAT = 26
+
+
+def _unpack_ufloat(bits: Any, mant_bits: int) -> Any:
+    """Vectorized unpack of unsigned 11-bit (5e6m) or 10-bit (5e5m) float (bias 15)."""
+    import numpy as np  # noqa: PLC0415
+
+    exp = (bits >> mant_bits) & 0x1F
+    mant = bits & ((1 << mant_bits) - 1)
+    scale = float(1 << mant_bits)
+    out = np.zeros(bits.shape, dtype=np.float32)
+    normal = (exp > 0) & (exp < 31)
+    sub = (exp == 0) & (mant > 0)
+    out[normal] = np.ldexp(1.0 + mant[normal].astype(np.float32) / scale, exp[normal].astype(np.int32) - 15)
+    out[sub] = np.ldexp(mant[sub].astype(np.float32) / scale, -14)
+    out[exp == 31] = 16.0
+    return out
+
+
+def decode_r11g11b10_float(data: bytes, *, width: int, height: int, row_pitch: int = 0) -> Any:
+    """Decode packed `DXGI_FORMAT_R11G11B10_FLOAT` (`u32` per pixel) into `(H, W, 3)` float32 RGB."""
+    import numpy as np  # noqa: PLC0415
+
+    stride = row_pitch if row_pitch >= width * 4 else width * 4
+    raw = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, : width * 4]
+    u32 = np.frombuffer(raw.tobytes(), dtype=np.uint32).reshape((height, width))
+    r = _unpack_ufloat(u32 & 0x7FF, 6)
+    g = _unpack_ufloat((u32 >> 11) & 0x7FF, 6)
+    b = _unpack_ufloat((u32 >> 22) & 0x3FF, 5)
+    return np.stack([r, g, b], axis=2)
 
 
 def parse_prb1_header(data: bytes) -> dict[str, Any] | None:
@@ -37,10 +67,18 @@ def _decode_raw_array(
     height: int,
     row_pitch: int = 0,
     stretch: float = 1.0,
+    dxgi_format: int | None = None,
 ) -> Any:
     import numpy as np  # noqa: PLC0415
 
-    if mode == "heatmap":
+    if mode == "r11g11b10" or (mode in ("raw", "tonemap") and dxgi_format == DXGI_FORMAT_R11G11B10_FLOAT):
+        if len(data) >= height * width * 4:
+            hdr = np.maximum(decode_r11g11b10_float(data, width=width, height=height, row_pitch=row_pitch), 0.0) * float(stretch)
+            mapped = hdr / (1.0 + hdr)
+            srgb = np.power(np.clip(mapped, 0.0, 1.0), 1.0 / 2.2)
+            return (srgb * 255.0).astype(np.uint8)
+
+    if mode == "heatmap" or (mode == "raw" and dxgi_format == 61):
         stride = row_pitch if row_pitch >= width else width
         buf = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, :width]
         v = np.clip(buf.astype(np.float32) * float(stretch) / 255.0, 0.0, 1.0)
@@ -49,7 +87,7 @@ def _decode_raw_array(
         b = np.clip(v * 3.0 - 2.0, 0.0, 1.0)
         return (np.stack([r, g, b], axis=2) * 255.0).astype(np.uint8)
 
-    if mode == "depth":
+    if (mode == "depth" or (mode == "raw" and dxgi_format == 41)) and len(data) >= height * width * 4:
         stride = row_pitch if row_pitch >= width * 4 else width * 4
         raw = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, : width * 4]
         d = np.frombuffer(raw.tobytes(), dtype=np.float32).reshape((height, width))
@@ -60,7 +98,7 @@ def _decode_raw_array(
         g8 = (norm * 255.0).astype(np.uint8)
         return np.stack([g8, g8, g8], axis=2)
 
-    if mode == "mv":
+    if (mode == "mv" or (mode == "raw" and dxgi_format == 34)) and len(data) >= height * width * 4:
         stride = row_pitch if row_pitch >= width * 4 else width * 4
         raw = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, : width * 4]
         mv = np.frombuffer(raw.tobytes(), dtype=np.float16).astype(np.float32).reshape((height, width, 2))
@@ -71,15 +109,20 @@ def _decode_raw_array(
         b = np.clip(1.0 - mag, 0.0, 1.0)
         return (np.stack([r, g, b], axis=2) * 255.0).astype(np.uint8)
 
-    # Default / tonemap: R16G16B16A16_FLOAT (8 B/px) or R32G32B32A32_FLOAT (16 B/px)
+    # Default / tonemap: R16G16B16A16_FLOAT (8 B/px) or R32G32B32A32_FLOAT (16 B/px), fallback to grayscale uint8
     if len(data) >= height * width * 16 and (row_pitch == 0 or row_pitch >= width * 16):
         stride = row_pitch if row_pitch >= width * 16 else width * 16
         raw = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, : width * 16]
         rgba = np.frombuffer(raw.tobytes(), dtype=np.float32).reshape((height, width, 4))[:, :, :3]
-    else:
+    elif len(data) >= height * width * 8:
         stride = row_pitch if row_pitch >= width * 8 else width * 8
         raw = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, : width * 8]
         rgba = np.frombuffer(raw.tobytes(), dtype=np.float16).astype(np.float32).reshape((height, width, 4))[:, :, :3]
+    else:
+        stride = row_pitch if row_pitch >= width else width
+        buf = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, :width]
+        g8 = np.clip(buf.astype(np.float32) * float(stretch), 0.0, 255.0).astype(np.uint8)
+        return np.stack([g8, g8, g8], axis=2)
     hdr = np.maximum(np.nan_to_num(rgba, nan=0.0, posinf=16.0, neginf=0.0), 0.0) * float(stretch)
     mapped = hdr / (1.0 + hdr)
     srgb = np.power(np.clip(mapped, 0.0, 1.0), 1.0 / 2.2)
@@ -125,17 +168,19 @@ def decode_buffer_to_png(
 
     raw_bytes = src.read_bytes()
     hdr = parse_prb1_header(raw_bytes)
+    dxgi_fmt: int | None = None
     if hdr is not None:
         w = int(hdr["width"])
         h = int(hdr["height"])
         pitch = int(hdr["row_pitch"])
+        dxgi_fmt = int(hdr["dxgi_format"])
         payload = raw_bytes[int(hdr["payload_offset"]):]
     else:
         if not width or not height:
             raise ValueError("width and height are required for headerless .raw buffers")
         w, h, pitch, payload = int(width), int(height), 0, raw_bytes
 
-    rgb = _decode_raw_array(payload, mode=mode, width=w, height=h, row_pitch=pitch, stretch=factor)
+    rgb = _decode_raw_array(payload, mode=mode, width=w, height=h, row_pitch=pitch, stretch=factor, dxgi_format=dxgi_fmt)
     Image.fromarray(rgb, mode="RGB").save(out_png)
     return out_png
 

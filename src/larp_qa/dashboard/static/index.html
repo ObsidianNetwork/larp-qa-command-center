@@ -21,14 +21,24 @@
   <main>
     <section id="tab-builds" class="panel active"><pre id="builds-out">Loading builds...</pre></section>
     <section id="tab-bench" class="panel">
+      <div class="bar">
+        <label>Baseline: <select id="cmp-base"></select></label>
+        <label>Head: <select id="cmp-head"></select></label>
+        <button id="cmp-btn">Compare Runs</button>
+      </div>
       <div id="p99-badges" class="bar"></div>
+      <div id="cmp-table"></div>
+      <pre id="cmp-md">Select Baseline and Head runs, then click Compare Runs.</pre>
       <pre id="runs-out">Loading runs...</pre>
     </section>
     <section id="tab-visual" class="panel">
       <div class="bar">
+        <label>Run: <select id="vis-run"></select></label>
+        <button id="vis-run-btn">Score Visual Gate</button>
         <label><input type="checkbox" id="visual-stretch10x" /> 10x Brightness Stretch</label>
       </div>
-      <pre id="visual-out">Select a run via /api/visual?build=&lt;b&gt;&amp;run=&lt;r&gt;</pre>
+      <div id="vis-thumbs" class="thumbs"></div>
+      <pre id="visual-out">Select a run and click Score Visual Gate.</pre>
     </section>
     <section id="tab-copilot" class="panel">
       <div class="bar">
@@ -36,7 +46,16 @@
         <select id="cp-stretch"><option value="1">1x</option><option value="5">5x</option><option value="10" selected>10x</option></select>
         <label><input type="checkbox" id="cp-beep" checked /> Beep</label>
         <button id="cp-capture-btn">Capture 15s</button>
+        <button id="cp-passes-btn">Trigger passes_now</button>
         <span id="cp-countdown" class="pill">idle</span>
+      </div>
+      <div class="bar">
+        <input id="wp-name" placeholder="waypoint-name (e.g. pier-view)" value="pier-view" />
+        <button id="wp-save-btn">Save Waypoint</button>
+        <label><input type="checkbox" id="lc-rr" /> RR</label>
+        <label><input type="checkbox" id="lc-aniso" checked /> 16x Aniso</label>
+        <label><input type="checkbox" id="lc-reactive" checked /> Reactive</label>
+        <button id="lc-apply-btn">Apply live_ctrl.ini</button>
       </div>
       <div class="bar">
         <label>Preset:</label>
@@ -51,14 +70,17 @@
     </section>
     <section id="tab-passes" class="panel">
       <div class="bar">
-        <label>Stretch: <input id="pass-stretch" type="range" min="1" max="10" step="1" value="1" /> <span id="pass-stretch-val">1x</span></label>
+        <label>Run: <select id="pass-run"></select></label>
+        <label>Pass: <select id="pass-file"></select></label>
         <select id="pass-mode">
           <option value="raw">Raw</option>
           <option value="tonemap">HDR Tonemap</option>
           <option value="heatmap">Reactive Heatmap</option>
           <option value="depth">Depth Linear</option>
           <option value="mv">Motion Vectors</option>
+          <option value="r11g11b10">R11G11B10 HDR</option>
         </select>
+        <label>Stretch: <input id="pass-stretch" type="range" min="1" max="10" step="1" value="1" /> <span id="pass-stretch-val">1x</span></label>
       </div>
       <div class="split">
         <img id="pass-img-raw" alt="Raw presented frame" />

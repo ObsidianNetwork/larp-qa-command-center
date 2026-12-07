@@ -13,5 +13,13 @@ main { padding: 16px 20px; }
 .bar input, .bar select, .bar button { background: #161b22; color: #e6edf3; border: 1px solid #30363d; padding: 5px 10px; border-radius: 6px; }
 .bar button { background: #238636; border-color: #2ea043; cursor: pointer; }
 .split { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
-.split img { width: 100%; min-height: 120px; background: #161b22; border: 1px solid #30363d; border-radius: 6px; object-fit: contain; }
+.split img { width: 100%; min-height: 160px; background: #161b22; border: 1px solid #30363d; border-radius: 6px; object-fit: contain; }
+.thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.thumbs figure { margin: 0; background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 6px; }
+.thumbs img { width: 100%; border-radius: 4px; display: block; }
+.thumbs figcaption { font-size: 0.75rem; color: #9ea7b3; margin-top: 4px; }
+.cmp-tbl { width: 100%; border-collapse: collapse; margin-bottom: 12px; font-size: 0.85rem; }
+.cmp-tbl th, .cmp-tbl td { border: 1px solid #30363d; padding: 6px 10px; text-align: right; }
+.cmp-tbl th:first-child, .cmp-tbl td:first-child { text-align: left; }
+.cmp-tbl thead { background: #161b22; }
 pre { background: #161b22; padding: 14px; border-radius: 8px; overflow: auto; font-size: 0.85rem; }

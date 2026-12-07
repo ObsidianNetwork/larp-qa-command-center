@@ -43,14 +43,38 @@ def _is_same_origin_post(headers: Any) -> bool:
     return True
 
 
+_CACHE_LOCK = threading.Lock()
+_BUILD_CACHE: dict[Path, tuple[int, dict[str, Any]]] = {}
+_RUN_CACHE: dict[Path, tuple[int, dict[str, Any]]] = {}
+
+
+def _dir_sig(d: Path) -> int:
+    sig = 0
+    for name in ("larp-seal.json", "presentmon.csv", "telemetry.jsonl", "play.log", "copilot_summary.json"):
+        p = d / name
+        if p.is_file():
+            try:
+                st = p.stat()
+                sig ^= (st.st_mtime_ns + st.st_size)
+            except OSError:
+                pass
+    return sig
+
+
 def collect_builds(builds_dir: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     if not builds_dir.is_dir():
         return out
     for sf in sorted(builds_dir.glob("*/larp-seal.json")):
         bdir = sf.parent
+        sig = _dir_sig(bdir)
+        with _CACHE_LOCK:
+            cached = _BUILD_CACHE.get(bdir)
+            if cached is not None and cached[0] == sig:
+                out.append(cached[1])
+                continue
         chk = seal.check_seal(bdir)
-        out.append({
+        entry = {
             "tag": chk["checks"].get("tag") or bdir.name,
             "commit_sha": chk["checks"].get("commit_sha"),
             "ok": chk["ok"],
@@ -58,37 +82,55 @@ def collect_builds(builds_dir: Path) -> list[dict[str, Any]]:
             "mi_malloc_imports": chk["checks"].get("mi_malloc_imports"),
             "shader_replace_count": chk["checks"].get("shader_replace_count"),
             "errors": chk["errors"],
-        })
+        }
+        with _CACHE_LOCK:
+            _BUILD_CACHE[bdir] = (sig, entry)
+        out.append(entry)
     return out
 
 
-def collect_runs(builds_dir: Path) -> list[dict[str, Any]]:
+def collect_runs(builds_dir: Path, runs_dir: Path | None = None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    if not builds_dir.is_dir():
-        return out
-    for rdir in sorted(builds_dir.glob("*/runs/*")):
-        if not rdir.is_dir():
-            continue
+    sources: list[tuple[str, Path]] = []
+    if builds_dir.is_dir():
+        for rdir in sorted(builds_dir.glob("*/runs/*")):
+            if rdir.is_dir():
+                sources.append((rdir.parent.parent.name, rdir))
+    if runs_dir is not None and runs_dir.is_dir():
+        for rdir in sorted(runs_dir.iterdir()):
+            if rdir.is_dir():
+                sources.append(("_runs", rdir))
+    for bname, rdir in sources:
+        sig = _dir_sig(rdir)
+        with _CACHE_LOCK:
+            cached = _RUN_CACHE.get(rdir)
+            if cached is not None and cached[0] == sig:
+                out.append({**cached[1], "build": bname})
+                continue
         tri = triage.triage_run(rdir)
         pm: dict[str, Any] | None = None
         try:
             pm = presentmon.summarize_rows(presentmon.load_presentmon_csv(rdir))
         except FileNotFoundError:
             pm = None
-        out.append({
-            "build": rdir.parent.parent.name,
+        entry = {
+            "build": bname,
             "run": rdir.name,
             "verdict": tri["verdict"],
             "crashes": tri["crash_count"],
             "telemetry": tri["telemetry"],
             "presentmon": pm,
-        })
+        }
+        with _CACHE_LOCK:
+            _RUN_CACHE[rdir] = (sig, entry)
+        out.append(entry)
     return out
 
 
 def make_server(
     builds_dir: str | Path,
     *,
+    runs_dir: str | Path | None = None,
     fixtures_dir: str | Path | None = None,
     copilot_dir: str | Path | None = None,
     host: str = "127.0.0.1",
@@ -98,6 +140,7 @@ def make_server(
     if host not in ("127.0.0.1", "localhost"):
         raise ValueError(f"refused non-loopback bind host: {host!r}")
     root = Path(builds_dir).resolve()
+    rroot = Path(runs_dir).resolve() if runs_dir else None
     froot = Path(fixtures_dir).resolve() if fixtures_dir else (root / "fixtures")
     croot = Path(copilot_dir).resolve() if copilot_dir else (root / "copilot")
     state_lock = threading.Lock()
@@ -106,6 +149,10 @@ def make_server(
     def _resolve_run(build: str, run: str) -> Path | None:
         if not build or not run:
             return None
+        if build == "_runs" and rroot is not None:
+            cand_r = (rroot / run).resolve()
+            if cand_r.is_relative_to(rroot) and cand_r.is_dir():
+                return cand_r
         cand = (root / build / "runs" / run).resolve()
         if cand.is_relative_to(root) and cand.is_dir():
             return cand
@@ -170,11 +217,30 @@ def make_server(
             elif p == "/api/builds":
                 self._send_json(HTTPStatus.OK, {"ok": True, "builds": collect_builds(root)})
             elif p == "/api/runs":
-                self._send_json(HTTPStatus.OK, {"ok": True, "runs": collect_runs(root)})
+                self._send_json(HTTPStatus.OK, {"ok": True, "runs": collect_runs(root, rroot)})
+            elif p == "/api/compare":
+                bb = (qs.get("base_build") or [""])[0]
+                br = (qs.get("base_run") or [""])[0]
+                hb = (qs.get("head_build") or [""])[0]
+                hr = (qs.get("head_run") or [""])[0]
+                from_s = float((qs.get("from_s") or ["0"])[0])
+                base_dir = _resolve_run(bb, br)
+                head_dir = _resolve_run(hb, hr)
+                if base_dir is None or head_dir is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid base or head run"})
+                    return
+                try:
+                    comp = presentmon.compare_runs(base_dir, head_dir, from_s=from_s)
+                    md = presentmon.format_compare_markdown(comp, base_label=base_dir.name, head_label=head_dir.name)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "compare": comp, "markdown": md})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             elif p == "/api/copilot/status":
                 with state_lock:
                     st_copy = dict(copilot_state)
                 self._send_json(HTTPStatus.OK, {"ok": True, "status": st_copy})
+            elif p == "/api/copilot/waypoints":
+                self._send_json(HTTPStatus.OK, copilot.waypoint_list(croot))
             elif p == "/api/fixtures":
                 self._send_json(HTTPStatus.OK, copilot.fixture_list(froot))
             elif p == "/api/visual":
@@ -209,7 +275,7 @@ def make_server(
             elif p == "/api/events":
                 with state_lock:
                     busy = bool(copilot_state["busy"])
-                payload = json.dumps({"builds": len(collect_builds(root)), "runs": len(collect_runs(root)), "copilot_busy": busy})
+                payload = json.dumps({"builds": len(collect_builds(root)), "runs": len(collect_runs(root, rroot)), "copilot_busy": busy})
                 body = f"event: snapshot\ndata: {payload}\n\n".encode("utf-8")
                 self._send_bytes(body, "text/event-stream; charset=utf-8")
             else:
@@ -255,6 +321,52 @@ def make_server(
 
                 threading.Thread(target=_worker, daemon=True).start()
                 self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "started": True, "scene": scene})
+            elif p == "/api/copilot/waypoints/save":
+                name = str(body.get("name") or "").strip()
+                try:
+                    res = copilot.waypoint_save(
+                        name,
+                        croot,
+                        cam_pos=body.get("cam_pos"),
+                        yaw_deg=float(body.get("yaw_deg") or 0.0),
+                        pitch_deg=float(body.get("pitch_deg") or 0.0),
+                        fov_deg=float(body["fov_deg"]) if body.get("fov_deg") is not None else None,
+                        time_of_day=body.get("time_of_day"),
+                        fixture=body.get("fixture"),
+                        notes=body.get("notes"),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/copilot/live-ctrl":
+                settings = body.get("settings")
+                sub = str(body.get("scene") or "_live").strip()
+                if not sub or not copilot._SCENE_RE.match(sub):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid scene/target"})
+                    return
+                target_dir = (croot / sub).resolve()
+                if not target_dir.is_relative_to(croot) or target_dir == croot:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "target outside copilot_dir"})
+                    return
+                try:
+                    res = copilot.write_live_ctrl(target_dir, settings)
+                    self._send_json(HTTPStatus.OK, res)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/copilot/passes-now":
+                sub = str(body.get("scene") or "_live").strip()
+                if not sub or not copilot._SCENE_RE.match(sub):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid scene/target"})
+                    return
+                target_cap = (croot / sub / "captures").resolve()
+                if not target_cap.is_relative_to(croot):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "capture dir outside copilot_dir"})
+                    return
+                try:
+                    res = copilot.trigger_passes_now(target_cap)
+                    self._send_json(HTTPStatus.OK, res)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             elif p == "/api/fixtures/snapshot":
                 name = str(body.get("name") or "").strip()
                 data_dir = str(body.get("data_dir") or "").strip()
@@ -273,12 +385,13 @@ def make_server(
 def serve(
     builds_dir: str | Path,
     *,
+    runs_dir: str | Path | None = None,
     fixtures_dir: str | Path | None = None,
     copilot_dir: str | Path | None = None,
     host: str = "127.0.0.1",
     port: int = 8765,
 ) -> None:
-    srv = make_server(builds_dir, fixtures_dir=fixtures_dir, copilot_dir=copilot_dir, host=host, port=port)
+    srv = make_server(builds_dir, runs_dir=runs_dir, fixtures_dir=fixtures_dir, copilot_dir=copilot_dir, host=host, port=port)
     try:
         srv.serve_forever()
     finally:

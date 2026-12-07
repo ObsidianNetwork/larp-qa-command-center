@@ -9,15 +9,203 @@ for (const btn of tabs) {
   });
 }
 
+let allRuns = [];
+let currentPasses = [];
+let lastVisualResult = null;
+
+function parseRunVal(val) {
+  const idx = (val || "").indexOf("::");
+  if (idx < 0) return { build: "", run: "" };
+  return { build: val.slice(0, idx), run: val.slice(idx + 2) };
+}
+
+function populateRunSelect(sel, runs) {
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = "";
+  for (const r of runs) {
+    const opt = document.createElement("option");
+    opt.value = `${r.build}::${r.run}`;
+    const fps = r.presentmon?.fps_mean != null ? ` (${r.presentmon.fps_mean} fps)` : "";
+    opt.textContent = `${r.build} / ${r.run}${fps}`;
+    sel.appendChild(opt);
+  }
+  if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+}
+
+function renderCompareTable(comp, baseLabel, headLabel) {
+  const b = comp.base, h = comp.head, d = comp.delta;
+  const rows = [
+    ["FPS mean", "fps_mean", ""],
+    ["1% low FPS", "fps_1pct_low", ""],
+    ["0.1% low FPS", "fps_0_1pct_low", ""],
+    ["FrameTime p50", "ft_p50_ms", " ms"],
+    ["FrameTime p99", "ft_p99_ms", " ms"],
+    ["FrameTime p999", "ft_p999_ms", " ms"],
+    ["FrameTime max", "ft_max_ms", " ms"],
+    ["Stalls >150ms/min", "stalls_150_per_min", ""],
+    ["Stalls >250ms/min", "stalls_250_per_min", ""],
+  ];
+  const tbl = document.createElement("table");
+  tbl.className = "cmp-tbl";
+  tbl.innerHTML = `<thead><tr><th>Metric</th><th>${baseLabel}</th><th>${headLabel}</th><th>Delta</th></tr></thead>`;
+  const tb = document.createElement("tbody");
+  for (const [label, key, unit] of rows) {
+    const tr = document.createElement("tr");
+    const bv = b[key] != null ? `${b[key]}${unit}` : "n/a";
+    const hv = h[key] != null ? `${h[key]}${unit}` : "n/a";
+    const dv = d[key] != null ? `${d[key] >= 0 ? "+" : ""}${d[key].toFixed(2)}${unit}` : "n/a";
+    tr.innerHTML = `<td>${label}</td><td>${bv}</td><td>${hv}</td><td>${dv}</td>`;
+    tb.appendChild(tr);
+  }
+  tbl.appendChild(tb);
+  const host = document.getElementById("cmp-table");
+  if (host) { host.innerHTML = ""; host.appendChild(tbl); }
+  const badges = document.getElementById("p99-badges");
+  if (badges) {
+    badges.innerHTML = "";
+    for (const txt of [
+      `FPS: ${b.fps_mean ?? "n/a"} -> ${h.fps_mean ?? "n/a"}`,
+      `p99: ${b.ft_p99_ms ?? "n/a"} -> ${h.ft_p99_ms ?? "n/a"} ms`,
+      `max: ${b.ft_max_ms ?? "n/a"} -> ${h.ft_max_ms ?? "n/a"} ms`,
+    ]) {
+      const sp = document.createElement("span");
+      sp.className = "pill";
+      sp.textContent = txt;
+      badges.appendChild(sp);
+    }
+  }
+}
+
+async function runCompare() {
+  const b = parseRunVal(document.getElementById("cmp-base")?.value);
+  const h = parseRunVal(document.getElementById("cmp-head")?.value);
+  if (!b.run || !h.run) return;
+  const q = new URLSearchParams({ base_build: b.build, base_run: b.run, head_build: h.build, head_run: h.run });
+  const res = await fetch(`/api/compare?${q}`);
+  const data = await res.json();
+  if (!data.ok) {
+    document.getElementById("cmp-md").textContent = `Compare error: ${data.error || "unknown"}`;
+    return;
+  }
+  renderCompareTable(data.compare, b.run, h.run);
+  document.getElementById("cmp-md").textContent = data.markdown;
+}
+
+function renderVisualThumbs() {
+  const host = document.getElementById("vis-thumbs");
+  if (!host || !lastVisualResult) return;
+  const { build, run, visual } = lastVisualResult;
+  const stretch = document.getElementById("visual-stretch10x")?.checked ? "10" : "1";
+  host.innerHTML = "";
+  for (const im of (visual.images || [])) {
+    const fig = document.createElement("figure");
+    const img = document.createElement("img");
+    const q = new URLSearchParams({ build, run, file: `captures/${im.name}`, mode: "raw", stretch });
+    img.src = `/api/image?${q}`;
+    img.alt = im.name;
+    const cap = document.createElement("figcaption");
+    cap.textContent = `${im.name} (${stretch}x) | C=${im.artifact_c_speckles?.per_mp_ge20}/MP | A=${im.artifact_a_shadow_blocks?.strict_black_tiles}`;
+    fig.appendChild(img);
+    fig.appendChild(cap);
+    host.appendChild(fig);
+  }
+}
+
+async function runVisualGate() {
+  const { build, run } = parseRunVal(document.getElementById("vis-run")?.value);
+  if (!run) return;
+  const q = new URLSearchParams({ build, run });
+  const res = await fetch(`/api/visual?${q}`);
+  const data = await res.json();
+  document.getElementById("visual-out").textContent = JSON.stringify(data, null, 2);
+  if (data.ok && data.visual) {
+    lastVisualResult = { build, run, visual: data.visual };
+    renderVisualThumbs();
+  }
+}
+
+function updatePassImages() {
+  const { build, run } = parseRunVal(document.getElementById("pass-run")?.value);
+  const file = document.getElementById("pass-file")?.value || "";
+  const mode = document.getElementById("pass-mode")?.value || "raw";
+  const stretch = document.getElementById("pass-stretch")?.value || "1";
+  const stretchVal = document.getElementById("pass-stretch-val");
+  if (stretchVal) stretchVal.textContent = `${stretch}x`;
+  if (!run || !file) return;
+  const rawPass = currentPasses.find((p) => p.file.toLowerCase().endsWith(".png")) || { file };
+  const rawImg = document.getElementById("pass-img-raw");
+  const bufImg = document.getElementById("pass-img-buf");
+  if (rawImg) {
+    const qRaw = new URLSearchParams({ build, run, file: rawPass.file, mode: "raw", stretch: "1" });
+    rawImg.src = `/api/image?${qRaw}`;
+  }
+  if (bufImg) {
+    const qBuf = new URLSearchParams({ build, run, file, mode, stretch });
+    bufImg.src = `/api/image?${qBuf}`;
+  }
+}
+
+async function loadPassesForRun() {
+  const { build, run } = parseRunVal(document.getElementById("pass-run")?.value);
+  if (!run) return;
+  const q = new URLSearchParams({ build, run });
+  const res = await fetch(`/api/passes?${q}`);
+  const data = await res.json();
+  currentPasses = data.passes || [];
+  const sel = document.getElementById("pass-file");
+  if (sel) {
+    sel.innerHTML = "";
+    for (const p of currentPasses) {
+      const opt = document.createElement("option");
+      opt.value = p.file;
+      opt.textContent = `${p.name} [${p.dxgi_format || "bin"}]`;
+      sel.appendChild(opt);
+    }
+    const nonPng = currentPasses.find((p) => !p.file.toLowerCase().endsWith(".png"));
+    if (nonPng) {
+      sel.value = nonPng.file;
+      const modeSel = document.getElementById("pass-mode");
+      if (modeSel && nonPng.default_mode) modeSel.value = nonPng.default_mode;
+    }
+  }
+  document.getElementById("passes-meta").textContent = JSON.stringify(currentPasses, null, 2);
+  updatePassImages();
+}
+
 const presetSel = document.getElementById("cp-preset");
 const presetEnv = document.getElementById("cp-preset-env");
 const syncPreset = () => { if (presetEnv && presetSel) presetEnv.textContent = presetSel.value; };
 presetSel?.addEventListener("change", syncPreset);
 syncPreset();
 
-const stretchSlider = document.getElementById("pass-stretch");
-const stretchVal = document.getElementById("pass-stretch-val");
-stretchSlider?.addEventListener("input", () => { if (stretchVal) stretchVal.textContent = `${stretchSlider.value}x`; });
+document.getElementById("cmp-btn")?.addEventListener("click", runCompare);
+document.getElementById("vis-run-btn")?.addEventListener("click", runVisualGate);
+document.getElementById("visual-stretch10x")?.addEventListener("change", renderVisualThumbs);
+document.getElementById("pass-run")?.addEventListener("change", loadPassesForRun);
+document.getElementById("pass-file")?.addEventListener("change", () => {
+  const sel = document.getElementById("pass-file")?.value;
+  const hit = currentPasses.find((p) => p.file === sel);
+  if (hit && hit.default_mode) {
+    const modeSel = document.getElementById("pass-mode");
+    if (modeSel) modeSel.value = hit.default_mode;
+  }
+  updatePassImages();
+});
+document.getElementById("pass-mode")?.addEventListener("change", updatePassImages);
+document.getElementById("pass-stretch")?.addEventListener("input", updatePassImages);
+
+async function refreshCopilot() {
+  const [cRes, fRes, wRes] = await Promise.all([
+    fetch("/api/copilot/status"),
+    fetch("/api/fixtures"),
+    fetch("/api/copilot/waypoints"),
+  ]);
+  const [cJson, fJson, wJson] = await Promise.all([cRes.json(), fRes.json(), wRes.json()]);
+  document.getElementById("copilot-out").textContent = JSON.stringify({ status: cJson.status, waypoints: wJson, fixtures: fJson }, null, 2);
+  const cd = document.getElementById("cp-countdown");
+  if (cd) cd.textContent = cJson.status?.busy ? "capturing..." : "idle";
+}
 
 document.getElementById("cp-capture-btn")?.addEventListener("click", async () => {
   const scene = document.getElementById("cp-scene").value.trim() || "scene-01";
@@ -30,21 +218,65 @@ document.getElementById("cp-capture-btn")?.addEventListener("click", async () =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ scene, seconds: 15, frames: 5, stretch, beep }),
   });
-  await refresh();
+  await refreshCopilot();
 });
 
-async function refresh() {
-  const [bRes, rRes, cRes, fRes] = await Promise.all([
-    fetch("/api/builds"),
-    fetch("/api/runs"),
-    fetch("/api/copilot/status"),
-    fetch("/api/fixtures"),
-  ]);
-  const [bJson, rJson, cJson, fJson] = await Promise.all([bRes.json(), rRes.json(), cRes.json(), fRes.json()]);
+document.getElementById("cp-passes-btn")?.addEventListener("click", async () => {
+  const scene = document.getElementById("cp-scene").value.trim() || "_live";
+  await fetch("/api/copilot/passes-now", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ scene }),
+  });
+  await refreshCopilot();
+});
+
+document.getElementById("wp-save-btn")?.addEventListener("click", async () => {
+  const name = document.getElementById("wp-name").value.trim() || "waypoint-01";
+  await fetch("/api/copilot/waypoints/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, cam_pos: [0, 0, 0], yaw_deg: 0, pitch_deg: 0 }),
+  });
+  await refreshCopilot();
+});
+
+document.getElementById("lc-apply-btn")?.addEventListener("click", async () => {
+  const scene = document.getElementById("cp-scene").value.trim() || "_live";
+  const settings = {
+    rr: Boolean(document.getElementById("lc-rr")?.checked),
+    aniso_16: Boolean(document.getElementById("lc-aniso")?.checked),
+    dlss_reactive_mask: Boolean(document.getElementById("lc-reactive")?.checked),
+  };
+  await fetch("/api/copilot/live-ctrl", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ scene, settings }),
+  });
+  await refreshCopilot();
+});
+
+async function refreshAll() {
+  const [bRes, rRes] = await Promise.all([fetch("/api/builds"), fetch("/api/runs")]);
+  const [bJson, rJson] = await Promise.all([bRes.json(), rRes.json()]);
+  allRuns = rJson.runs || [];
   document.getElementById("builds-out").textContent = JSON.stringify(bJson.builds, null, 2);
-  document.getElementById("runs-out").textContent = JSON.stringify(rJson.runs, null, 2);
-  document.getElementById("copilot-out").textContent = JSON.stringify({ status: cJson.status, fixtures: fJson }, null, 2);
-  const cd = document.getElementById("cp-countdown");
-  if (cd) cd.textContent = cJson.status?.busy ? "capturing..." : "idle";
+  document.getElementById("runs-out").textContent = JSON.stringify(allRuns, null, 2);
+
+  const pmRuns = allRuns.filter((r) => r.presentmon && r.presentmon.frames > 0);
+  populateRunSelect(document.getElementById("cmp-base"), pmRuns.length ? pmRuns : allRuns);
+  populateRunSelect(document.getElementById("cmp-head"), pmRuns.length ? pmRuns : allRuns);
+  const headSel = document.getElementById("cmp-head");
+  if (headSel && headSel.options.length > 1) headSel.selectedIndex = 1;
+  populateRunSelect(document.getElementById("vis-run"), allRuns);
+  populateRunSelect(document.getElementById("pass-run"), allRuns);
+
+  await refreshCopilot();
+  if (pmRuns.length >= 2) await runCompare();
+  if (allRuns.length >= 1) {
+    await runVisualGate();
+    await loadPassesForRun();
+  }
 }
-refresh();
+
+refreshAll();

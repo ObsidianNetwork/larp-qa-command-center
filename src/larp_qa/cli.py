@@ -80,6 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_d = sub.add_parser("dashboard", help="Run localhost (127.0.0.1) 5-tab QA dashboard")
     p_d.add_argument("--builds-dir", type=Path, required=True)
+    p_d.add_argument("--runs-dir", type=Path, default=None)
     p_d.add_argument("--fixtures-dir", type=Path, default=None)
     p_d.add_argument("--copilot-dir", type=Path, default=None)
     p_d.add_argument("--port", type=int, default=8765)
@@ -146,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "dashboard":
         dash_server.serve(
             args.builds_dir,
+            runs_dir=args.runs_dir,
             fixtures_dir=args.fixtures_dir,
             copilot_dir=args.copilot_dir,
             port=args.port,

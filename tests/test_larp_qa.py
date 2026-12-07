@@ -266,8 +266,11 @@ class TestLarpQaStandalone(unittest.TestCase):
             plist = pass_viewer.list_run_passes(run_dir)
             self.assertEqual(plist["count"], 5)
 
-            # 5-tab dashboard routes + POST Origin guard + path-traversal guard
-            srv = dash_server.make_server(root, host="127.0.0.1", port=0)
+            # 5-tab dashboard routes + POST Origin guard + path-traversal guard + external --runs-dir
+            ext_runs = root / "ext_runs"
+            (ext_runs / "ext-r1" / "captures").mkdir(parents=True)
+            Image.fromarray(np.full((16, 16, 3), 24, dtype=np.uint8), mode="RGB").save(ext_runs / "ext-r1" / "captures" / "frame-001.png")
+            srv = dash_server.make_server(root, runs_dir=ext_runs, host="127.0.0.1", port=0)
             port = srv.server_address[1]
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
@@ -276,6 +279,11 @@ class TestLarpQaStandalone(unittest.TestCase):
                     html = r_html.read().decode("utf-8")
                     self.assertIn("Live Co-Pilot", html)
                     self.assertIn("Pass Inspector", html)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/runs", timeout=5) as r_runs:
+                    run_names = {(x["build"], x["run"]) for x in json.loads(r_runs.read().decode("utf-8"))["runs"]}
+                    self.assertIn(("_runs", "ext-r1"), run_names)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/passes?build=_runs&run=ext-r1", timeout=5) as r_ep:
+                    self.assertEqual(json.loads(r_ep.read().decode("utf-8"))["count"], 1)
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/passes?build=wave5&run=r1", timeout=5) as r_p:
                     self.assertEqual(json.loads(r_p.read().decode("utf-8"))["count"], 5)
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/image?build=wave5&run=r1&file=captures/frame-001.png&stretch=10", timeout=5) as r_i:
@@ -309,6 +317,110 @@ class TestLarpQaStandalone(unittest.TestCase):
                     with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
                         urllib.request.urlopen(req_bad, timeout=5)
                     self.assertEqual(ctx_bad.exception.code, 400)
+
+                # New Tier-1 routes: waypoints save/list, live-ctrl allowlist, passes-now
+                req_wp = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/copilot/waypoints/save",
+                    data=json.dumps({"name": "pier-view", "cam_pos": [1.5, 2.5, 3.5], "yaw_deg": 45.0, "pitch_deg": -5.0}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_wp, timeout=5) as r_wp:
+                    self.assertTrue(json.loads(r_wp.read().decode("utf-8"))["ok"])
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/copilot/waypoints", timeout=5) as r_wl:
+                    wl = json.loads(r_wl.read().decode("utf-8"))
+                    self.assertEqual(wl["count"], 1)
+                    self.assertEqual(wl["waypoints"][0]["name"], "pier-view")
+                # Waypoint traversal rejected with 400
+                req_wp_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/copilot/waypoints/save",
+                    data=json.dumps({"name": "../escape"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_wp_bad:
+                    urllib.request.urlopen(req_wp_bad, timeout=5)
+                self.assertEqual(ctx_wp_bad.exception.code, 400)
+
+                # live-ctrl allowlist works & rejects unknown keys
+                req_lc = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/copilot/live-ctrl",
+                    data=json.dumps({"scene": "pier", "settings": {"rr": True, "aniso_16": "on"}}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_lc, timeout=5) as r_lc:
+                    self.assertTrue(json.loads(r_lc.read().decode("utf-8"))["ok"])
+                with self.assertRaises(ValueError):
+                    copilot.write_live_ctrl(root / "lc_bad", {"evil_key": "1"})
+
+                # passes-now trigger
+                req_pn = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/copilot/passes-now",
+                    data=json.dumps({"scene": "pier"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_pn, timeout=5) as r_pn:
+                    pn = json.loads(r_pn.read().decode("utf-8"))
+                    self.assertTrue(pn["ok"])
+                    self.assertTrue(Path(pn["path"]).is_file())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_r11g11b10_float_decode(self) -> None:
+        import struct
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as td:
+            # Pack R=1.0 (exp=15<<6=0x3C0), G=2.0 (exp=16<<6=0x400), B=0.5 (exp=14<<5=0x1C0)
+            packed = (0x3C0) | (0x400 << 11) | (0x1C0 << 22)
+            payload = np.full((8, 8), packed, dtype=np.uint32).tobytes()
+            rgb = pass_viewer.decode_r11g11b10_float(payload, width=8, height=8)
+            self.assertAlmostEqual(float(rgb[0, 0, 0]), 1.0, places=3)
+            self.assertAlmostEqual(float(rgb[0, 0, 1]), 2.0, places=3)
+            self.assertAlmostEqual(float(rgb[0, 0, 2]), 0.5, places=3)
+
+            prb = Path(td) / "hdr_r11.prb1"
+            prb.write_bytes(b"PRB1" + struct.pack("<IIIII", 8, 8, 26, 32, 24) + payload)
+            for m in ("raw", "tonemap", "heatmap", "depth", "mv", "r11g11b10"):
+                out_png = pass_viewer.decode_buffer_to_png(prb, mode=m, stretch=1.0)
+                self.assertTrue(out_png.is_file())
+
+    def test_compare_endpoint_cache_and_intptr_unwrap(self) -> None:
+        self.assertEqual(copilot._unwrap_int({"value": 525008}), 525008)
+        self.assertEqual(copilot._unwrap_int(4242), 4242)
+        self.assertEqual(copilot._unwrap_int(None), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            r1 = root / "runs" / "b1"
+            r2 = root / "runs" / "h1"
+            r1.mkdir(parents=True)
+            r2.mkdir(parents=True)
+            for rdir, ft in ((r1, 30.0), (r2, 20.0)):
+                lines = ["CPUStartTime,FrameTime,CPUBusy,GPUBusy"]
+                for i in range(40):
+                    lines.append(f"{i * ft:.3f},{ft:.3f},5.0,12.0")
+                (rdir / "presentmon.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            c1 = dash_server.collect_runs(root, root / "runs")
+            c2 = dash_server.collect_runs(root, root / "runs")
+            self.assertEqual(len(c1), 2)
+            self.assertEqual(c1, c2)
+
+            srv = dash_server.make_server(root, runs_dir=root / "runs", host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{port}/api/compare?base_build=_runs&base_run=b1&head_build=_runs&head_run=h1"
+                with urllib.request.urlopen(url, timeout=5) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(data["ok"])
+                    self.assertGreater(data["compare"]["delta"]["fps_mean"], 10.0)
+                    self.assertIn("FrameTime p99", data["markdown"])
             finally:
                 srv.shutdown()
                 srv.server_close()
