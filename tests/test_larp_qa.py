@@ -1,0 +1,318 @@
+"""Unit tests for standalone `larp-qa-command-center` (PresentMon, visual-gate, triage, seal, dashboard, scrub-check)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from contextlib import redirect_stdout
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from larp_qa import cli, copilot, pass_viewer, presentmon, scrub, seal, triage, visual_gate
+from larp_qa.dashboard import server as dash_server
+
+
+class TestLarpQaStandalone(unittest.TestCase):
+    def test_presentmon_pacing_compare_and_markdown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_csv = root / "base.csv"
+            head_csv = root / "head.csv"
+
+            def write_pm(path: Path, ft_ms: float, stall_ms: float) -> None:
+                lines = ["CPUStartTime,FrameTime,CPUBusy,GPUBusy"]
+                t = 0.0
+                for i in range(120):
+                    ft = stall_ms if i == 60 else ft_ms
+                    lines.append(f"{t:.3f},{ft:.3f},{ft * 0.4:.3f},{ft * 0.8:.3f}")
+                    t += ft
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            write_pm(base_csv, 25.0, 280.0)
+            write_pm(head_csv, 20.0, 20.0)
+
+            comp = presentmon.compare_runs(base_csv, head_csv)
+            self.assertTrue(comp["ok"])
+            self.assertGreater(comp["delta"]["fps_mean"], 5.0)
+            self.assertLess(comp["delta"]["ft_p99_ms"], 0.0)
+            self.assertLess(comp["delta"]["ft_p999_ms"], 0.0)
+            self.assertEqual(comp["base"]["stalls_250ms"], 1)
+            self.assertEqual(comp["head"]["stalls_250ms"], 0)
+            md = presentmon.format_compare_markdown(comp, base_label="Base", head_label="Head")
+            self.assertIn("FrameTime p999", md)
+            self.assertIn("Stalls >250ms/min", md)
+
+    def test_visual_gate_numeric_sort_dark_skip_and_abc(self) -> None:
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            cap = run_dir / "captures"
+            cap.mkdir()
+            dark = np.zeros((540, 960, 3), dtype=np.uint8)
+            for n in (1, 4, 8, 16):
+                Image.fromarray(dark, mode="RGB").save(cap / f"frame-{n}.png")
+
+            arr = np.full((540, 960, 3), 120, dtype=np.uint8)
+            for y in range(300, 420):
+                arr[y, 500:800, :] = min(185, 100 + ((y - 300) // 8) * 3)
+            for idx in range(10):
+                arr[120 + idx * 10, 400 + idx * 15, :] = 200
+            for tx in (30, 31):
+                for ty in (20, 21):
+                    arr[ty * 12:(ty + 1) * 12, tx * 12:(tx + 1) * 12, :] = 0
+            Image.fromarray(arr, mode="RGB").save(cap / "frame-3610.png")
+
+            names = [p.name for p in visual_gate.find_run_screenshots(run_dir)]
+            self.assertEqual(names[-1], "frame-3610.png")
+            sc = visual_gate.score_run_artifacts(run_dir, max_images=5)
+            self.assertTrue(sc["present"])
+            self.assertEqual(sc["skipped_dark_frames"], 4)
+            self.assertEqual(sc["scored_count"], 1)
+            self.assertEqual(sc["max_strict_black_tiles"], 4)
+            self.assertGreater(sc["max_speckle_per_mp_20"], 0.0)
+            self.assertGreater(sc["max_banding_step_ge2_per_1k"], 0.0)
+
+    def test_triage_dred_and_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td) / "run-ok"
+            rdir.mkdir()
+            (rdir / "play.log").write_text("INFO startup ok\n", encoding="utf-8")
+            (rdir / "telemetry.jsonl").write_text('{"fps": 48.0, "draws": 4200, "vram_mb": 6100.0, "shared_mb": 900.0, "dropped": 0}\n', encoding="utf-8")
+            res = triage.triage_run(rdir)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["verdict"], "PASS")
+            self.assertEqual(res["telemetry"]["fps_med"], 48.0)
+
+            rfail = Path(td) / "run-fail"
+            rfail.mkdir()
+            (rfail / "play.log").write_text("ERROR DXGI_ERROR_DEVICE_REMOVED breadcrumb_op=31\n", encoding="utf-8")
+            res2 = triage.triage_run(rfail)
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["dred_breadcrumbs"][0]["name"], "DISPATCHRAYS")
+
+    def test_seal_check_mimalloc_policies(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td) / "wave5"
+            exe = sdir / "bin" / "larp.exe"
+            exe.parent.mkdir(parents=True)
+            data = b"MZ...mi_malloc..."
+            exe.write_bytes(data)
+            (sdir / "larp-seal.json").write_text(
+                json.dumps({"tag": "wave5", "commit_sha": "ecbd66eb", "executable": str(exe), "executable_sha256": hashlib.sha256(data).hexdigest()}),
+                encoding="utf-8",
+            )
+            self.assertTrue(seal.check_seal(sdir, mimalloc_policy="allow")["ok"])
+            self.assertTrue(seal.check_seal(sdir, mimalloc_policy="require")["ok"])
+            self.assertFalse(seal.check_seal(sdir, mimalloc_policy="forbid")["ok"])
+
+    def test_dashboard_http_sse_and_host_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv = dash_server.make_server(root, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/events", timeout=5) as resp:
+                    self.assertIn("event: snapshot", resp.read().decode("utf-8"))
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/health", headers={"Host": "evil.example.com"})
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_scrub_check_self_test_and_cli(self) -> None:
+        res = scrub.scrub_tree(REPO_ROOT)
+        self.assertTrue(res["ok"], f"scrub violations: {res['violations']}")
+        self.assertEqual(res["violation_count"], 0)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["scrub-check", str(REPO_ROOT), "--json"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(buf.getvalue())["ok"])
+
+    def test_copilot_capture_and_fixtures(self) -> None:
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Clean failure when no larp.exe is running
+            res_none = copilot.copilot_capture("deck", seconds=5, frames=2, out_dir=root / "none", find_proc_fn=lambda pid: None)
+            self.assertFalse(res_none["ok"])
+
+            # 2. Mocked OS-boundary end-to-end capture
+            class FakePopen:
+                def __init__(self, cmd, **kw):
+                    csv_p = Path(cmd[cmd.index("--output_file") + 1])
+                    lines = ["CPUStartTime,FrameTime,CPUBusy,GPUBusy"]
+                    t = 0.0
+                    for i in range(40):
+                        ft = 215.0 if i == 10 else 18.0
+                        lines.append(f"{t:.3f},{ft:.3f},6.0,14.0")
+                        t += ft
+                    csv_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+            def fake_cap(png_path: Path, *, hwnd: int):
+                Image.fromarray(np.full((540, 960, 3), 100, dtype=np.uint8), mode="RGB").save(png_path)
+                return {"ok": True}
+
+            res = copilot.copilot_capture(
+                "shoreline",
+                seconds=10,
+                frames=2,
+                out_dir=root / "cap",
+                stretch=10,
+                beep=True,
+                find_proc_fn=lambda pid: {"pid": 1234, "hwnd": 5678, "title": "LARP"},
+                capture_png_fn=fake_cap,
+                presentmon_exe_fn=lambda: Path("PresentMon.exe"),
+                popen_fn=FakePopen,
+                sleep_fn=lambda dt: None,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["frames_captured"], 2)
+            self.assertEqual(len(res["stretched_files"]), 2)
+            self.assertTrue((root / "cap" / "captures" / "stretch10x_frame-001.png").is_file())
+            self.assertEqual(res["presentmon"]["gt_200ms_count"], 1)
+            self.assertTrue((root / "cap" / "copilot_summary.json").is_file())
+
+            # PresentMon bin/ auto-discovery
+            pm_dir = root / "pm_root" / "bin"
+            pm_dir.mkdir(parents=True)
+            pm_bin = pm_dir / "PresentMon-2.6.0-x64.exe"
+            pm_bin.write_bytes(b"MZ")
+            self.assertEqual(copilot._find_presentmon_exe(root / "pm_root"), pm_bin)
+
+            # 3. Fixture snapshot & list CLI + tamper check
+            src = root / "profile_data"
+            src.mkdir()
+            (src / "slot.sav").write_bytes(b"SLOT-01")
+            froot = root / "fixtures"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc1 = cli.main(["fixture-snapshot", "--name", "shoreline", "--data-dir", str(src), "--fixtures-root", str(froot), "--commit-sha", "abc123", "--json"])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(json.loads(buf.getvalue())["manifest"]["file_count"], 1)
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli.main(["fixture-list", "--fixtures-root", str(froot), "--json"])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(json.loads(buf2.getvalue())["ok"])
+
+    def test_pass_viewer_and_5tab_dashboard_security(self) -> None:
+        import struct
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "wave5" / "runs" / "r1"
+            (run_dir / "captures").mkdir(parents=True)
+            img_p = run_dir / "captures" / "frame-001.png"
+            Image.fromarray(np.full((16, 16, 3), 12, dtype=np.uint8), mode="RGB").save(img_p)
+
+            # Synthetic PRB1 R8_UNORM reactive mask, R32_FLOAT depth, R16G16_FLOAT mv, R16G16B16A16_FLOAT hdr
+            def write_prb1(p: Path, w: int, h: int, fmt: int, pitch: int, payload: bytes) -> None:
+                p.write_bytes(b"PRB1" + struct.pack("<IIIII", w, h, fmt, pitch, 24) + payload)
+
+            p_hm = run_dir / "reactive.prb1"
+            write_prb1(p_hm, 8, 8, 61, 8, bytes([128] * 64))
+            p_dp = run_dir / "depth.prb1"
+            write_prb1(p_dp, 8, 8, 41, 32, np.linspace(0.0, 1.0, 64, dtype=np.float32).tobytes())
+            p_mv = run_dir / "mv.prb1"
+            write_prb1(p_mv, 8, 8, 34, 32, np.zeros((8, 8, 2), dtype=np.float16).tobytes())
+            p_hdr = run_dir / "hdr.prb1"
+            write_prb1(p_hdr, 8, 8, 10, 64, np.ones((8, 8, 4), dtype=np.float16).tobytes())
+
+            (run_dir / "pass_manifest.json").write_text(json.dumps({
+                "passes": [
+                    {"name": "reactive", "file": "reactive.prb1", "dxgi_format": "R8_UNORM", "default_mode": "heatmap"},
+                    {"name": "depth", "file": "depth.prb1", "dxgi_format": "R32_FLOAT", "default_mode": "depth"},
+                    {"name": "mv", "file": "mv.prb1", "dxgi_format": "R16G16_FLOAT", "default_mode": "mv"},
+                    {"name": "hdr", "file": "hdr.prb1", "dxgi_format": "R16G16B16A16_FLOAT", "default_mode": "tonemap"},
+                ]
+            }), encoding="utf-8")
+
+            for p_buf, mode in ((img_p, "raw"), (p_hm, "heatmap"), (p_dp, "depth"), (p_mv, "mv"), (p_hdr, "tonemap")):
+                out_png = pass_viewer.decode_buffer_to_png(p_buf, mode=mode, stretch=10.0)
+                self.assertTrue(out_png.is_file())
+
+            plist = pass_viewer.list_run_passes(run_dir)
+            self.assertEqual(plist["count"], 5)
+
+            # 5-tab dashboard routes + POST Origin guard + path-traversal guard
+            srv = dash_server.make_server(root, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r_html:
+                    html = r_html.read().decode("utf-8")
+                    self.assertIn("Live Co-Pilot", html)
+                    self.assertIn("Pass Inspector", html)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/passes?build=wave5&run=r1", timeout=5) as r_p:
+                    self.assertEqual(json.loads(r_p.read().decode("utf-8"))["count"], 5)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/image?build=wave5&run=r1&file=captures/frame-001.png&stretch=10", timeout=5) as r_i:
+                    self.assertTrue(r_i.read().startswith(b"\x89PNG"))
+                # Path traversal blocked
+                with self.assertRaises(urllib.error.HTTPError) as ctx_trav:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/image?build=wave5&run=r1&file=../../secret.txt", timeout=5)
+                self.assertEqual(ctx_trav.exception.code, 403)
+                # Cross-origin POST blocked
+                req_post = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/copilot/capture",
+                    data=b'{"scene":"x"}',
+                    headers={"Content-Type": "application/json", "Origin": "https://evil.example.com"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_post:
+                    urllib.request.urlopen(req_post, timeout=5)
+                self.assertEqual(ctx_post.exception.code, 403)
+                # Invalid / traversal scene name on POST /api/copilot/capture rejected with 400
+                for bad_scene in ("..", ".", ".hidden", "../escape"):
+                    with self.assertRaises(ValueError):
+                        copilot.copilot_capture(bad_scene, out_dir=root / "bad", find_proc_fn=lambda pid: None)
+                    with self.assertRaises(ValueError):
+                        copilot.fixture_snapshot(bad_scene, run_dir, fixtures_root=root / "fx")
+                    req_bad = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/copilot/capture",
+                        data=json.dumps({"scene": bad_scene}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                        urllib.request.urlopen(req_bad, timeout=5)
+                    self.assertEqual(ctx_bad.exception.code, 400)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

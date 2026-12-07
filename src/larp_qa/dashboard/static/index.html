@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LARP QA Command Center</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header>
+    <h1>LARP QA Command Center</h1>
+    <span id="status-pill" class="pill">127.0.0.1 localhost</span>
+  </header>
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="builds">Builds &amp; Seals</button>
+    <button class="tab" data-tab="bench">Before / After Bench</button>
+    <button class="tab" data-tab="visual">Visual Gate</button>
+    <button class="tab" data-tab="copilot">Live Co-Pilot</button>
+    <button class="tab" data-tab="passes">Pass Inspector</button>
+  </nav>
+  <main>
+    <section id="tab-builds" class="panel active"><pre id="builds-out">Loading builds...</pre></section>
+    <section id="tab-bench" class="panel">
+      <div id="p99-badges" class="bar"></div>
+      <pre id="runs-out">Loading runs...</pre>
+    </section>
+    <section id="tab-visual" class="panel">
+      <div class="bar">
+        <label><input type="checkbox" id="visual-stretch10x" /> 10x Brightness Stretch</label>
+      </div>
+      <pre id="visual-out">Select a run via /api/visual?build=&lt;b&gt;&amp;run=&lt;r&gt;</pre>
+    </section>
+    <section id="tab-copilot" class="panel">
+      <div class="bar">
+        <input id="cp-scene" placeholder="scene-name (e.g. night-shoreline)" value="night-shoreline" />
+        <select id="cp-stretch"><option value="1">1x</option><option value="5">5x</option><option value="10" selected>10x</option></select>
+        <label><input type="checkbox" id="cp-beep" checked /> Beep</label>
+        <button id="cp-capture-btn">Capture 15s</button>
+        <span id="cp-countdown" class="pill">idle</span>
+      </div>
+      <div class="bar">
+        <label>Preset:</label>
+        <select id="cp-preset">
+          <option value="LARP_RR=0 LARP_ANISO_16=1 LARP_DLSS_REACTIVE_MASK=1">Recommended (16x Aniso + Reactive)</option>
+          <option value="LARP_RR=1 LARP_ANISO_16=1 LARP_DLSS_REACTIVE_MASK=1">Ray Reconstruction (LARP_RR=1)</option>
+          <option value="LARP_RR=0 LARP_ANISO_16=0 LARP_DLSS_REACTIVE_MASK=0 LARP_DLSS_MIP_BIAS=0">A/B Toggles OFF</option>
+        </select>
+        <code id="cp-preset-env"></code>
+      </div>
+      <pre id="copilot-out">Loading Co-Pilot status &amp; fixtures...</pre>
+    </section>
+    <section id="tab-passes" class="panel">
+      <div class="bar">
+        <label>Stretch: <input id="pass-stretch" type="range" min="1" max="10" step="1" value="1" /> <span id="pass-stretch-val">1x</span></label>
+        <select id="pass-mode">
+          <option value="raw">Raw</option>
+          <option value="tonemap">HDR Tonemap</option>
+          <option value="heatmap">Reactive Heatmap</option>
+          <option value="depth">Depth Linear</option>
+          <option value="mv">Motion Vectors</option>
+        </select>
+      </div>
+      <div class="split">
+        <img id="pass-img-raw" alt="Raw presented frame" />
+        <img id="pass-img-buf" alt="Intermediate pass buffer" />
+      </div>
+      <pre id="passes-meta">Pass metadata table (shader hash / format / size)</pre>
+    </section>
+  </main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

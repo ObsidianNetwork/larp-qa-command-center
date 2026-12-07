@@ -1,0 +1,285 @@
+"""Localhost-only (`127.0.0.1`) 5-tab HTTP + SSE server for `larp-qa-command-center`.
+
+Security invariants:
+- Binds strictly to `127.0.0.1` / `localhost`.
+- Enforces loopback `Host` header (`403` on non-loopback).
+- Enforces same-origin `Origin` / `Sec-Fetch-Site` check on all `POST` endpoints (`403` on cross-origin).
+- Enforces `Path.is_relative_to` containment on all run, pass, and image routes.
+"""
+
+from __future__ import annotations
+
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import threading
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from larp_qa import copilot, pass_viewer, presentmon, seal, triage, visual_gate
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+_ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
+
+
+def _is_loopback_host(host_header: str | None) -> bool:
+    if not host_header:
+        return True
+    h = host_header.strip().lower()
+    host = (h.split("]")[0] + "]") if h.startswith("[") else h.split(":")[0]
+    return host in _ALLOWED_HOSTS
+
+
+def _is_same_origin_post(headers: Any) -> bool:
+    sfs = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sfs and sfs not in ("same-origin", "none"):
+        return False
+    origin = (headers.get("Origin") or "").strip()
+    if origin:
+        parsed = urlparse(origin)
+        if not _is_loopback_host(parsed.netloc):
+            return False
+    return True
+
+
+def collect_builds(builds_dir: Path) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not builds_dir.is_dir():
+        return out
+    for sf in sorted(builds_dir.glob("*/larp-seal.json")):
+        bdir = sf.parent
+        chk = seal.check_seal(bdir)
+        out.append({
+            "tag": chk["checks"].get("tag") or bdir.name,
+            "commit_sha": chk["checks"].get("commit_sha"),
+            "ok": chk["ok"],
+            "mimalloc_policy": chk["checks"].get("mimalloc_policy"),
+            "mi_malloc_imports": chk["checks"].get("mi_malloc_imports"),
+            "shader_replace_count": chk["checks"].get("shader_replace_count"),
+            "errors": chk["errors"],
+        })
+    return out
+
+
+def collect_runs(builds_dir: Path) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not builds_dir.is_dir():
+        return out
+    for rdir in sorted(builds_dir.glob("*/runs/*")):
+        if not rdir.is_dir():
+            continue
+        tri = triage.triage_run(rdir)
+        pm: dict[str, Any] | None = None
+        try:
+            pm = presentmon.summarize_rows(presentmon.load_presentmon_csv(rdir))
+        except FileNotFoundError:
+            pm = None
+        out.append({
+            "build": rdir.parent.parent.name,
+            "run": rdir.name,
+            "verdict": tri["verdict"],
+            "crashes": tri["crash_count"],
+            "telemetry": tri["telemetry"],
+            "presentmon": pm,
+        })
+    return out
+
+
+def make_server(
+    builds_dir: str | Path,
+    *,
+    fixtures_dir: str | Path | None = None,
+    copilot_dir: str | Path | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+) -> ThreadingHTTPServer:
+    """Create a localhost-only `ThreadingHTTPServer` for the 5-tab QA dashboard."""
+    if host not in ("127.0.0.1", "localhost"):
+        raise ValueError(f"refused non-loopback bind host: {host!r}")
+    root = Path(builds_dir).resolve()
+    froot = Path(fixtures_dir).resolve() if fixtures_dir else (root / "fixtures")
+    croot = Path(copilot_dir).resolve() if copilot_dir else (root / "copilot")
+    state_lock = threading.Lock()
+    copilot_state: dict[str, Any] = {"busy": False, "last_scene": None, "last_result": None}
+
+    def _resolve_run(build: str, run: str) -> Path | None:
+        if not build or not run:
+            return None
+        cand = (root / build / "runs" / run).resolve()
+        if cand.is_relative_to(root) and cand.is_dir():
+            return cand
+        if build == "_copilot":
+            cand2 = (croot / run).resolve()
+            if cand2.is_relative_to(croot) and cand2.is_dir():
+                return cand2
+        return None
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, data: dict[str, Any]) -> None:
+            body = json.dumps(data).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_bytes(self, body: bytes, ctype: str) -> None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_static(self, rel_name: str, ctype: str) -> None:
+            fp = STATIC_DIR / rel_name
+            if not fp.is_file():
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            self._send_bytes(fp.read_bytes(), ctype)
+
+        def _read_json_body(self) -> dict[str, Any] | None:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0 or length > 65_536:
+                return None
+            try:
+                return json.loads(self.rfile.read(length).decode("utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return None
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not _is_loopback_host(self.headers.get("Host")):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "loopback Host required"})
+                return
+            parsed = urlparse(self.path)
+            p = parsed.path
+            qs = parse_qs(parsed.query)
+            if p in ("/", "/index.html"):
+                self._send_static("index.html", "text/html; charset=utf-8")
+            elif p == "/app.js":
+                self._send_static("app.js", "application/javascript; charset=utf-8")
+            elif p == "/styles.css":
+                self._send_static("styles.css", "text/css; charset=utf-8")
+            elif p == "/api/health":
+                self._send_json(HTTPStatus.OK, {"ok": True, "mode": "localhost", "builds_dir": root.name})
+            elif p == "/api/builds":
+                self._send_json(HTTPStatus.OK, {"ok": True, "builds": collect_builds(root)})
+            elif p == "/api/runs":
+                self._send_json(HTTPStatus.OK, {"ok": True, "runs": collect_runs(root)})
+            elif p == "/api/copilot/status":
+                with state_lock:
+                    st_copy = dict(copilot_state)
+                self._send_json(HTTPStatus.OK, {"ok": True, "status": st_copy})
+            elif p == "/api/fixtures":
+                self._send_json(HTTPStatus.OK, copilot.fixture_list(froot))
+            elif p == "/api/visual":
+                target = _resolve_run((qs.get("build") or [""])[0], (qs.get("run") or [""])[0])
+                if target is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid build/run"})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "visual": visual_gate.score_run_artifacts(target)})
+            elif p == "/api/passes":
+                target = _resolve_run((qs.get("build") or [""])[0], (qs.get("run") or [""])[0])
+                if target is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid build/run"})
+                    return
+                self._send_json(HTTPStatus.OK, pass_viewer.list_run_passes(target))
+            elif p == "/api/image":
+                target = _resolve_run((qs.get("build") or [""])[0], (qs.get("run") or [""])[0])
+                rel_f = (qs.get("file") or [""])[0]
+                if target is None or not rel_f:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid build/run/file"})
+                    return
+                img_path = (target / rel_f).resolve()
+                if not img_path.is_relative_to(target) or not img_path.is_file():
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "path outside run directory"})
+                    return
+                mode = (qs.get("mode") or ["raw"])[0]
+                stretch = float((qs.get("stretch") or ["1"])[0])
+                try:
+                    preview = pass_viewer.decode_buffer_to_png(img_path, cache_dir=target / ".qa_previews", mode=mode, stretch=stretch)
+                    self._send_bytes(preview.read_bytes(), "image/png")
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/events":
+                with state_lock:
+                    busy = bool(copilot_state["busy"])
+                payload = json.dumps({"builds": len(collect_builds(root)), "runs": len(collect_runs(root)), "copilot_busy": busy})
+                body = f"event: snapshot\ndata: {payload}\n\n".encode("utf-8")
+                self._send_bytes(body, "text/event-stream; charset=utf-8")
+            else:
+                self.send_error(HTTPStatus.NOT_FOUND)
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not _is_loopback_host(self.headers.get("Host")) or not _is_same_origin_post(self.headers):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "loopback same-origin POST required"})
+                return
+            p = urlparse(self.path).path
+            body = self._read_json_body()
+            if body is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid JSON body"})
+                return
+            if p == "/api/copilot/capture":
+                scene = str(body.get("scene") or "").strip()
+                if not scene or not copilot._SCENE_RE.match(scene):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid scene name"})
+                    return
+                out_scene_dir = (croot / scene).resolve()
+                if not out_scene_dir.is_relative_to(croot) or out_scene_dir == croot:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "scene path outside copilot_dir"})
+                    return
+                seconds = float(body.get("seconds") or 15.0)
+                frames = int(body.get("frames") or 5)
+                stretch = int(body.get("stretch") or 1)
+                beep = bool(body.get("beep") or False)
+                with state_lock:
+                    if copilot_state["busy"]:
+                        self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "capture already running"})
+                        return
+                    copilot_state["busy"] = True
+                    copilot_state["last_scene"] = scene
+
+                def _worker() -> None:
+                    try:
+                        res = copilot.copilot_capture(scene, seconds=seconds, frames=frames, out_dir=out_scene_dir, stretch=stretch, beep=beep)
+                    except Exception as exc:
+                        res = {"ok": False, "error": str(exc)}
+                    with state_lock:
+                        copilot_state["busy"] = False
+                        copilot_state["last_result"] = res
+
+                threading.Thread(target=_worker, daemon=True).start()
+                self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "started": True, "scene": scene})
+            elif p == "/api/fixtures/snapshot":
+                name = str(body.get("name") or "").strip()
+                data_dir = str(body.get("data_dir") or "").strip()
+                commit_sha = body.get("commit_sha")
+                try:
+                    res = copilot.fixture_snapshot(name, data_dir, fixtures_root=froot, commit_sha=commit_sha)
+                    self._send_json(HTTPStatus.OK, res)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            else:
+                self.send_error(HTTPStatus.NOT_FOUND)
+
+    return ThreadingHTTPServer((host, int(port)), Handler)
+
+
+def serve(
+    builds_dir: str | Path,
+    *,
+    fixtures_dir: str | Path | None = None,
+    copilot_dir: str | Path | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+) -> None:
+    srv = make_server(builds_dir, fixtures_dir=fixtures_dir, copilot_dir=copilot_dir, host=host, port=port)
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()

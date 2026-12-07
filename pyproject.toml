@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "larp-qa-command-center"
+version = "0.1.0"
+description = "Title-agnostic QA CLI, PresentMon before/after bench, visual regression gate, and localhost dashboard for larpcity/larp."
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+visual = ["pillow>=10.0", "numpy>=1.26"]
+
+[project.scripts]
+larp-qa = "larp_qa.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
