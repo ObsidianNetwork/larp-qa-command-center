@@ -45,6 +45,11 @@ def _sha256_file(path: Path) -> str:
 
 
 def _find_presentmon_exe(repo_root: Path | None = None) -> Path | None:
+    env_pm = os.environ.get("LARP_PRESENTMON")
+    if env_pm:
+        ep = Path(env_pm)
+        if ep.is_file():
+            return ep
     root = repo_root or Path(__file__).resolve().parent.parent.parent
     bin_dir = root / "bin"
     candidates: list[str | Path | None] = [

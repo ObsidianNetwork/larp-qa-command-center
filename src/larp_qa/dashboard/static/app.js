@@ -48,14 +48,26 @@ function renderCompareTable(comp, baseLabel, headLabel) {
   ];
   const tbl = document.createElement("table");
   tbl.className = "cmp-tbl";
-  tbl.innerHTML = `<thead><tr><th>Metric</th><th>${baseLabel}</th><th>${headLabel}</th><th>Delta</th></tr></thead>`;
+  const thead = document.createElement("thead");
+  const htr = document.createElement("tr");
+  for (const htxt of ["Metric", baseLabel, headLabel, "Delta"]) {
+    const th = document.createElement("th");
+    th.textContent = String(htxt);
+    htr.appendChild(th);
+  }
+  thead.appendChild(htr);
+  tbl.appendChild(thead);
   const tb = document.createElement("tbody");
   for (const [label, key, unit] of rows) {
     const tr = document.createElement("tr");
     const bv = b[key] != null ? `${b[key]}${unit}` : "n/a";
     const hv = h[key] != null ? `${h[key]}${unit}` : "n/a";
     const dv = d[key] != null ? `${d[key] >= 0 ? "+" : ""}${d[key].toFixed(2)}${unit}` : "n/a";
-    tr.innerHTML = `<td>${label}</td><td>${bv}</td><td>${hv}</td><td>${dv}</td>`;
+    for (const ctxt of [label, bv, hv, dv]) {
+      const td = document.createElement("td");
+      td.textContent = String(ctxt);
+      tr.appendChild(td);
+    }
     tb.appendChild(tr);
   }
   tbl.appendChild(tb);
@@ -194,6 +206,7 @@ document.getElementById("pass-file")?.addEventListener("change", () => {
 });
 document.getElementById("pass-mode")?.addEventListener("change", updatePassImages);
 document.getElementById("pass-stretch")?.addEventListener("input", updatePassImages);
+document.getElementById("pass-refresh-btn")?.addEventListener("click", refreshAll);
 
 async function refreshCopilot() {
   const [cRes, fRes, wRes] = await Promise.all([
@@ -219,6 +232,18 @@ document.getElementById("cp-capture-btn")?.addEventListener("click", async () =>
     body: JSON.stringify({ scene, seconds: 15, frames: 5, stretch, beep }),
   });
   await refreshCopilot();
+  const poll = setInterval(async () => {
+    try {
+      const r = await fetch("/api/copilot/status");
+      const j = await r.json();
+      if (!j.status?.busy) {
+        clearInterval(poll);
+        await refreshAll();
+      }
+    } catch {
+      clearInterval(poll);
+    }
+  }, 1500);
 });
 
 document.getElementById("cp-passes-btn")?.addEventListener("click", async () => {
@@ -229,6 +254,7 @@ document.getElementById("cp-passes-btn")?.addEventListener("click", async () => 
     body: JSON.stringify({ scene }),
   });
   await refreshCopilot();
+  setTimeout(() => { refreshAll(); }, 1500);
 });
 
 document.getElementById("wp-save-btn")?.addEventListener("click", async () => {

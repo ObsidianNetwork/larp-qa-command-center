@@ -421,9 +421,173 @@ class TestLarpQaStandalone(unittest.TestCase):
                     self.assertTrue(data["ok"])
                     self.assertGreater(data["compare"]["delta"]["fps_mean"], 10.0)
                     self.assertIn("FrameTime p99", data["markdown"])
+                # Invalid from_s returns 400
+                bad_url = f"http://127.0.0.1:{port}/api/compare?base_build=_runs&base_run=b1&head_build=_runs&head_run=h1&from_s=abc"
+                with self.assertRaises(urllib.error.HTTPError) as ctx_fs:
+                    urllib.request.urlopen(bad_url, timeout=5)
+                self.assertEqual(ctx_fs.exception.code, 400)
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_v022_passes_now_copilot_runs_prb1_formats_and_env_presentmon(self) -> None:
+        import os
+        import struct
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            croot = root / "copilot"
+            (croot / "waypoints").mkdir(parents=True)
+            scene_dir = croot / "live-scene"
+            scene_dir.mkdir(parents=True)
+            Image.fromarray(np.full((16, 16, 3), 64, dtype=np.uint8), mode="RGB").save(scene_dir / "frame-4096.png")
+            Image.fromarray(np.full((16, 16, 3), 96, dtype=np.uint8), mode="RGB").save(scene_dir / "frame-8192.png")
+
+            # 1. collect_runs includes _copilot, excludes waypoints, invalidates on passes-*/pass_manifest.json
+            runs_before = dash_server.collect_runs(root, copilot_dir=croot)
+            keys = {(r["build"], r["run"]) for r in runs_before}
+            self.assertIn(("_copilot", "live-scene"), keys)
+            self.assertNotIn(("_copilot", "waypoints"), keys)
+
+            sig_before = dash_server._dir_sig(scene_dir)
+            p100 = scene_dir / "passes-0100"
+            p200 = scene_dir / "passes-0200"
+            p100.mkdir()
+            p200.mkdir()
+
+            def write_prb1(p: Path, w: int, h: int, fmt: int, pitch: int, payload: bytes) -> None:
+                p.write_bytes(b"PRB1" + struct.pack("<IIIII", w, h, fmt, pitch, 24) + payload)
+
+            # RGBA8 (28): R=200, G=50, B=10, A=255
+            rgba_px = np.tile(np.array([200, 50, 10, 255], dtype=np.uint8), (8, 8, 1))
+            p_rgba = p100 / "rgba8.prb1"
+            write_prb1(p_rgba, 8, 8, 28, 32, rgba_px.tobytes())
+
+            # BGRA8 (87): B=10, G=50, R=200, A=255 -> decoded RGB should be (200, 50, 10)
+            bgra_px = np.tile(np.array([10, 50, 200, 255], dtype=np.uint8), (8, 8, 1))
+            p_bgra = p100 / "bgra8.prb1"
+            write_prb1(p_bgra, 8, 8, 87, 32, bgra_px.tobytes())
+
+            # R10G10B10A2_UNORM (24): R=1023, G=512, B=0, A=3
+            packed_10 = (1023) | (512 << 10) | (0 << 20) | (3 << 30)
+            p_r10 = p200 / "r10g10b10a2.prb1"
+            write_prb1(p_r10, 8, 8, 24, 32, np.full((8, 8), packed_10, dtype=np.uint32).tobytes())
+
+            # D32_FLOAT (40): 4 B/px float32
+            p_d32 = p200 / "depth40.prb1"
+            write_prb1(p_d32, 8, 8, 40, 32, np.linspace(0.0, 1.0, 64, dtype=np.float32).tobytes())
+
+            # R32_FLOAT_X8X24_TYPELESS (21): 8 B/px (float32 depth + u32 stencil)
+            d21 = np.zeros((8, 8, 2), dtype=np.float32)
+            d21[:, :, 0] = np.linspace(0.0, 1.0, 64, dtype=np.float32).reshape((8, 8))
+            p_d21 = p200 / "depth21.prb1"
+            write_prb1(p_d21, 8, 8, 21, 64, d21.tobytes())
+
+            (p100 / "pass_manifest.json").write_text(json.dumps({
+                "passes": [
+                    {"name": "rgba8", "file": "rgba8.prb1", "dxgi_format": 28, "default_mode": "raw"},
+                    {"name": "bgra8", "file": "bgra8.prb1", "dxgi_format": 87, "default_mode": "raw"},
+                ]
+            }), encoding="utf-8")
+            (p200 / "pass_manifest.json").write_text(json.dumps({
+                "passes": [
+                    {"name": "r10", "file": "r10g10b10a2.prb1", "dxgi_format": 24, "default_mode": "raw"},
+                    {"name": "d40", "file": "depth40.prb1", "dxgi_format": 40, "default_mode": "depth"},
+                    {"name": "d21", "file": "depth21.prb1", "dxgi_format": 21, "default_mode": "depth"},
+                ]
+            }), encoding="utf-8")
+
+            sig_after = dash_server._dir_sig(scene_dir)
+            self.assertNotEqual(sig_before, sig_after)
+
+            # Verify PRB1 format decoding exactness
+            with Image.open(pass_viewer.decode_buffer_to_png(p_rgba, mode="raw")) as im:
+                self.assertEqual(im.getpixel((0, 0)), (200, 50, 10))
+            with Image.open(pass_viewer.decode_buffer_to_png(p_bgra, mode="raw")) as im:
+                self.assertEqual(im.getpixel((0, 0)), (200, 50, 10))
+            with Image.open(pass_viewer.decode_buffer_to_png(p_r10, mode="raw")) as im:
+                r, g, b = im.getpixel((0, 0))
+                self.assertEqual(r, 255)
+                self.assertAlmostEqual(g, 127, delta=1)
+                self.assertEqual(b, 0)
+            for dp in (p_d32, p_d21):
+                for m in ("depth", "raw"):
+                    out_p = pass_viewer.decode_buffer_to_png(dp, mode=m)
+                    self.assertTrue(out_p.is_file())
+
+            # Verify list_run_passes puts newest passes-0200 first and includes top-level frame-*.png
+            plist = pass_viewer.list_run_passes(scene_dir)
+            files = [x["file"] for x in plist["passes"]]
+            self.assertTrue(files[0].startswith("passes-0200/"))
+            self.assertIn("frame-8192.png", files)
+            self.assertIn("frame-4096.png", files)
+
+            # 2. POST /api/copilot/passes-now writes directly into <copilot_dir>/<scene>/passes_now
+            srv = dash_server.make_server(root, copilot_dir=croot, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                req_pn = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/copilot/passes-now",
+                    data=json.dumps({"scene": "live-scene"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_pn, timeout=5) as r_pn:
+                    pn = json.loads(r_pn.read().decode("utf-8"))
+                    self.assertTrue(pn["ok"])
+                    self.assertEqual(Path(pn["path"]).resolve(), (scene_dir / "passes_now").resolve())
+                    self.assertTrue((scene_dir / "passes_now").is_file())
+                    self.assertFalse((scene_dir / "captures" / "passes_now").exists())
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/runs", timeout=5) as r_runs:
+                    r_pairs = {(x["build"], x["run"]) for x in json.loads(r_runs.read().decode("utf-8"))["runs"]}
+                    self.assertIn(("_copilot", "live-scene"), r_pairs)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 3. _find_presentmon_exe honors LARP_PRESENTMON env var
+            env_pm = root / "custom_pm.exe"
+            env_pm.write_bytes(b"MZ")
+            prev_env = os.environ.get("LARP_PRESENTMON")
+            os.environ["LARP_PRESENTMON"] = str(env_pm)
+            try:
+                self.assertEqual(copilot._find_presentmon_exe(root / "empty_repo"), env_pm)
+            finally:
+                if prev_env is None:
+                    os.environ.pop("LARP_PRESENTMON", None)
+                else:
+                    os.environ["LARP_PRESENTMON"] = prev_env
+
+    def test_pass_viewer_natural_numeric_sort(self) -> None:
+        import struct
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td) / "nat-run"
+            rdir.mkdir()
+            img = Image.fromarray(np.full((8, 8, 3), 80, dtype=np.uint8), mode="RGB")
+            for n in (1, 8, 64, 4096):
+                img.save(rdir / f"frame-{n}.png")
+            for pnum in (999, 1000):
+                pdir = rdir / f"passes-{pnum}"
+                pdir.mkdir()
+                buf = pdir / "buf.prb1"
+                buf.write_bytes(b"PRB1" + struct.pack("<IIIII", 4, 4, 28, 16, 24) + bytes(64))
+                (pdir / "pass_manifest.json").write_text(
+                    json.dumps({"passes": [{"name": f"p{pnum}", "file": "buf.prb1", "dxgi_format": 28}]}),
+                    encoding="utf-8",
+                )
+
+            plist = pass_viewer.list_run_passes(rdir)
+            files = [x["file"] for x in plist["passes"]]
+            self.assertLess(files.index("passes-1000/buf.prb1"), files.index("passes-999/buf.prb1"))
+            self.assertLess(files.index("frame-4096.png"), files.index("frame-8.png"))
+            self.assertLess(files.index("frame-64.png"), files.index("frame-8.png"))
 
 
 if __name__ == "__main__":

@@ -50,12 +50,25 @@ _RUN_CACHE: dict[Path, tuple[int, dict[str, Any]]] = {}
 
 def _dir_sig(d: Path) -> int:
     sig = 0
-    for name in ("larp-seal.json", "presentmon.csv", "telemetry.jsonl", "play.log", "copilot_summary.json"):
-        p = d / name
+    files: list[Path] = [
+        d / name
+        for name in (
+            "larp-seal.json",
+            "presentmon.csv",
+            "telemetry.jsonl",
+            "play.log",
+            "copilot_summary.json",
+            "pass_manifest.json",
+        )
+    ]
+    if d.is_dir():
+        files.extend(sorted(d.glob("passes-*/pass_manifest.json")))
+        files.extend(sorted(d.glob("frame-*.png")))
+    for p in files:
         if p.is_file():
             try:
                 st = p.stat()
-                sig ^= (st.st_mtime_ns + st.st_size)
+                sig ^= hash((p.name, p.parent.name, st.st_mtime_ns, st.st_size))
             except OSError:
                 pass
     return sig
@@ -89,7 +102,11 @@ def collect_builds(builds_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
-def collect_runs(builds_dir: Path, runs_dir: Path | None = None) -> list[dict[str, Any]]:
+def collect_runs(
+    builds_dir: Path,
+    runs_dir: Path | None = None,
+    copilot_dir: Path | None = None,
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     sources: list[tuple[str, Path]] = []
     if builds_dir.is_dir():
@@ -100,6 +117,10 @@ def collect_runs(builds_dir: Path, runs_dir: Path | None = None) -> list[dict[st
         for rdir in sorted(runs_dir.iterdir()):
             if rdir.is_dir():
                 sources.append(("_runs", rdir))
+    if copilot_dir is not None and copilot_dir.is_dir():
+        for rdir in sorted(copilot_dir.iterdir()):
+            if rdir.is_dir() and rdir.name != "waypoints":
+                sources.append(("_copilot", rdir))
     for bname, rdir in sources:
         sig = _dir_sig(rdir)
         with _CACHE_LOCK:
@@ -217,13 +238,17 @@ def make_server(
             elif p == "/api/builds":
                 self._send_json(HTTPStatus.OK, {"ok": True, "builds": collect_builds(root)})
             elif p == "/api/runs":
-                self._send_json(HTTPStatus.OK, {"ok": True, "runs": collect_runs(root, rroot)})
+                self._send_json(HTTPStatus.OK, {"ok": True, "runs": collect_runs(root, rroot, croot)})
             elif p == "/api/compare":
                 bb = (qs.get("base_build") or [""])[0]
                 br = (qs.get("base_run") or [""])[0]
                 hb = (qs.get("head_build") or [""])[0]
                 hr = (qs.get("head_run") or [""])[0]
-                from_s = float((qs.get("from_s") or ["0"])[0])
+                try:
+                    from_s = float((qs.get("from_s") or ["0"])[0])
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid from_s"})
+                    return
                 base_dir = _resolve_run(bb, br)
                 head_dir = _resolve_run(hb, hr)
                 if base_dir is None or head_dir is None:
@@ -275,7 +300,7 @@ def make_server(
             elif p == "/api/events":
                 with state_lock:
                     busy = bool(copilot_state["busy"])
-                payload = json.dumps({"builds": len(collect_builds(root)), "runs": len(collect_runs(root, rroot)), "copilot_busy": busy})
+                payload = json.dumps({"builds": len(collect_builds(root)), "runs": len(collect_runs(root, rroot, croot)), "copilot_busy": busy})
                 body = f"event: snapshot\ndata: {payload}\n\n".encode("utf-8")
                 self._send_bytes(body, "text/event-stream; charset=utf-8")
             else:
@@ -358,8 +383,8 @@ def make_server(
                 if not sub or not copilot._SCENE_RE.match(sub):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid scene/target"})
                     return
-                target_cap = (croot / sub / "captures").resolve()
-                if not target_cap.is_relative_to(croot):
+                target_cap = (croot / sub).resolve()
+                if not target_cap.is_relative_to(croot) or target_cap == croot:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "capture dir outside copilot_dir"})
                     return
                 try:

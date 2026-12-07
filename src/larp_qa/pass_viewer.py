@@ -13,11 +13,22 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import re
 import struct
 from typing import Any
 
 VALID_MODES = frozenset({"raw", "tonemap", "heatmap", "depth", "mv", "r11g11b10"})
 DXGI_FORMAT_R11G11B10_FLOAT = 26
+_DIGITS_RE = re.compile(r"(\d+)")
+
+
+def _natural_key(path: Path) -> tuple[tuple[int, Any], ...]:
+    """Type-safe natural sort key splitting decimal runs into ints."""
+    return tuple(
+        (0, int(tok)) if tok.isdigit() else (1, tok.lower())
+        for tok in _DIGITS_RE.split(path.as_posix())
+        if tok
+    )
 
 
 def _unpack_ufloat(bits: Any, mant_bits: int) -> Any:
@@ -71,6 +82,23 @@ def _decode_raw_array(
 ) -> Any:
     import numpy as np  # noqa: PLC0415
 
+    if mode in ("raw", "tonemap") and dxgi_format in (28, 29, 87, 91) and len(data) >= height * width * 4:
+        stride = row_pitch if (row_pitch >= width * 4 and len(data) >= height * row_pitch) else width * 4
+        raw = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, : width * 4]
+        rgba = raw.reshape((height, width, 4))
+        rgb = rgba[:, :, [2, 1, 0]] if dxgi_format in (87, 91) else rgba[:, :, :3]
+        return np.clip(rgb.astype(np.float32) * float(stretch), 0.0, 255.0).astype(np.uint8)
+
+    if mode in ("raw", "tonemap") and dxgi_format == 24 and len(data) >= height * width * 4:
+        stride = row_pitch if (row_pitch >= width * 4 and len(data) >= height * row_pitch) else width * 4
+        raw = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, : width * 4]
+        u32 = np.frombuffer(raw.tobytes(), dtype=np.uint32).reshape((height, width))
+        r = (u32 & 0x3FF).astype(np.float32) / 1023.0
+        g = ((u32 >> 10) & 0x3FF).astype(np.float32) / 1023.0
+        b = ((u32 >> 20) & 0x3FF).astype(np.float32) / 1023.0
+        rgb = np.clip(np.stack([r, g, b], axis=2) * float(stretch), 0.0, 1.0)
+        return (rgb * 255.0).astype(np.uint8)
+
     if mode == "r11g11b10" or (mode in ("raw", "tonemap") and dxgi_format == DXGI_FORMAT_R11G11B10_FLOAT):
         if len(data) >= height * width * 4:
             hdr = np.maximum(decode_r11g11b10_float(data, width=width, height=height, row_pitch=row_pitch), 0.0) * float(stretch)
@@ -87,16 +115,24 @@ def _decode_raw_array(
         b = np.clip(v * 3.0 - 2.0, 0.0, 1.0)
         return (np.stack([r, g, b], axis=2) * 255.0).astype(np.uint8)
 
-    if (mode == "depth" or (mode == "raw" and dxgi_format == 41)) and len(data) >= height * width * 4:
-        stride = row_pitch if row_pitch >= width * 4 else width * 4
-        raw = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, : width * 4]
-        d = np.frombuffer(raw.tobytes(), dtype=np.float32).reshape((height, width))
-        d = np.nan_to_num(d, nan=0.0, posinf=1.0, neginf=0.0)
-        d_min, d_max = float(d.min()), float(d.max())
-        span = max(d_max - d_min, 1e-6)
-        norm = np.clip(((d - d_min) / span) * float(stretch), 0.0, 1.0)
-        g8 = (norm * 255.0).astype(np.uint8)
-        return np.stack([g8, g8, g8], axis=2)
+    if (mode == "depth" or (mode == "raw" and dxgi_format in (21, 39, 40, 41))):
+        if dxgi_format == 21 and len(data) >= height * width * 8:
+            stride = row_pitch if (row_pitch >= width * 8 and len(data) >= height * row_pitch) else width * 8
+            raw = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, : width * 8]
+            d = np.frombuffer(raw.tobytes(), dtype=np.float32).reshape((height, width, 2))[:, :, 0]
+        elif len(data) >= height * width * 4:
+            stride = row_pitch if (row_pitch >= width * 4 and len(data) >= height * row_pitch) else width * 4
+            raw = np.frombuffer(data[: height * stride], dtype=np.uint8).reshape((height, stride))[:, : width * 4]
+            d = np.frombuffer(raw.tobytes(), dtype=np.float32).reshape((height, width))
+        else:
+            d = None
+        if d is not None:
+            d = np.nan_to_num(d, nan=0.0, posinf=1.0, neginf=0.0)
+            d_min, d_max = float(d.min()), float(d.max())
+            span = max(d_max - d_min, 1e-6)
+            norm = np.clip(((d - d_min) / span) * float(stretch), 0.0, 1.0)
+            g8 = (norm * 255.0).astype(np.uint8)
+            return np.stack([g8, g8, g8], axis=2)
 
     if (mode == "mv" or (mode == "raw" and dxgi_format == 34)) and len(data) >= height * width * 4:
         stride = row_pitch if row_pitch >= width * 4 else width * 4
@@ -194,7 +230,7 @@ def list_run_passes(run_dir: str | Path) -> dict[str, Any]:
     passes: list[dict[str, Any]] = []
     seen: set[str] = set()
 
-    for mf in sorted(rdir.rglob("pass_manifest.json")):
+    for mf in sorted(rdir.rglob("pass_manifest.json"), key=_natural_key, reverse=True):
         try:
             data = json.loads(mf.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -215,7 +251,7 @@ def list_run_passes(run_dir: str | Path) -> dict[str, Any]:
                 "default_mode": entry.get("default_mode") or "raw",
             })
 
-    for cap in sorted(rdir.glob("captures/*.png")):
+    for cap in list(sorted(rdir.glob("frame-*.png"), key=_natural_key, reverse=True)) + list(sorted(rdir.glob("captures/*.png"), key=_natural_key)):
         rel = cap.relative_to(rdir).as_posix()
         if rel not in seen:
             seen.add(rel)
