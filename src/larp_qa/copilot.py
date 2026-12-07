@@ -823,14 +823,14 @@ def generate_anti_orbit_script(
         raise ValueError("invalid keepalive interval/range")
     lines: list[str] = []
     for t in press_a_times:
-        lines.append(f"{float(t):.2f} press A 250")
+        lines.append(f"{float(t):.2f}s press A 250")
     t = float(keepalive_start_s)
     end = float(keepalive_end_s)
     step = float(interval_s)
     while t <= end + 1e-9:
-        lines.append(f"{t:.2f} stick r 0.02 0.0")
-        lines.append(f"{t + 0.04:.2f} stick r -0.02 0.0")
-        lines.append(f"{t + 0.08:.2f} stick r 0 0")
+        lines.append(f"{t:.2f}s stick r 0.02 0.0")
+        lines.append(f"{t + 0.04:.2f}s stick r -0.02 0.0")
+        lines.append(f"{t + 0.08:.2f}s stick r 0 0")
         t += step
     dst = Path(out_path)
     dst.parent.mkdir(parents=True, exist_ok=True)

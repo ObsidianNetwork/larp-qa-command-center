@@ -750,15 +750,21 @@ class TestLarpQaStandalone(unittest.TestCase):
             self.assertFalse(d_nan["pose_matched"])
             self.assertTrue(json.dumps(d_nan, allow_nan=False))
 
-            # 2. generate_anti_orbit_script
+            # 2. generate_anti_orbit_script (strict seconds suffix required by gameinput/script.rs)
+            import re
+
             script_p = copilot.generate_anti_orbit_script(root / "anti_orbit.txt", press_a_times=(25, 35), keepalive_start_s=75, keepalive_end_s=87, interval_s=6.0)
             lines = script_p.read_text(encoding="utf-8").splitlines()
-            self.assertIn("25.00 press A 250", lines)
-            self.assertIn("35.00 press A 250", lines)
-            self.assertIn("75.00 stick r 0.02 0.0", lines)
-            self.assertIn("75.04 stick r -0.02 0.0", lines)
-            self.assertIn("75.08 stick r 0 0", lines)
-            self.assertIn("87.00 stick r 0.02 0.0", lines)
+            self.assertIn("25.00s press A 250", lines)
+            self.assertIn("35.00s press A 250", lines)
+            self.assertIn("75.00s stick r 0.02 0.0", lines)
+            self.assertIn("75.04s stick r -0.02 0.0", lines)
+            self.assertIn("75.08s stick r 0 0", lines)
+            self.assertIn("87.00s stick r 0.02 0.0", lines)
+            line_re = re.compile(r"^\d+(?:\.\d+)?s\s+(?:press|stick)\b")
+            for ln in lines:
+                if ln.strip() and not ln.strip().startswith("#"):
+                    self.assertRegex(ln, line_re)
 
             # 3. Mocked run_tier2_4scene_batch (detached guard + full 4-scene run)
             croot = root / "copilot"
