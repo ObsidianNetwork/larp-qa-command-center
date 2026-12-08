@@ -1090,7 +1090,7 @@ class TestLarpQaStandalone(unittest.TestCase):
 
             # MCP stdio JSON-RPC checks (12 tools in 8..12)
             init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.4.2")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.4.3")
             list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
             self.assertGreaterEqual(len(tool_names), 8)
@@ -2080,7 +2080,7 @@ class TestLarpQaStandalone(unittest.TestCase):
                     mf = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(mf["schema_version"], 1)
                 self.assertEqual(mf["name"], "larp-qa-command-center")
-                self.assertEqual(mf["version"], "0.4.2")
+                self.assertEqual(mf["version"], "0.4.3")
                 self.assertEqual(mf["start_with"], "/api/agent/snapshot")
                 self.assertEqual(len(mf["tools"]), 12)
                 self.assertEqual(mf["endpoints"]["copy_lint"], "POST /api/copy-lint")
