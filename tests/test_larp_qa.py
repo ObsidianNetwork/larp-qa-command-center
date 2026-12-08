@@ -1090,7 +1090,7 @@ class TestLarpQaStandalone(unittest.TestCase):
 
             # MCP stdio JSON-RPC checks (12 tools in 8..12)
             init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.4.0")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.4.1")
             list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
             self.assertGreaterEqual(len(tool_names), 8)
@@ -2053,6 +2053,58 @@ class TestLarpQaStandalone(unittest.TestCase):
 
                 st_origin, _ = post_lint({"text": "hello"}, origin="https://evil.example.com")
                 self.assertEqual(st_origin, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_v041_agent_manifest_and_snapshot_collector_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            b1 = root / "b1"
+            r1 = b1 / "runs" / "r1"
+            r1.mkdir(parents=True)
+            (b1 / "larp-seal.json").write_text(json.dumps({"tag": "b1"}), encoding="utf-8")
+            (r1 / "play.log").write_text("2026-12-09T01:00:00Z INFO app: ok\n", encoding="utf-8")
+            (r1 / "presentmon.csv").write_text(
+                "CPUStartTimeInSeconds,FrameTime,CPUBusy,GPUBusy\n0.0,16.67,3.0,10.0\n0.02,16.67,3.0,10.0\n",
+                encoding="utf-8",
+            )
+
+            srv = dash_server.make_server(root, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/agent/manifest", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    mf = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(mf["schema_version"], 1)
+                self.assertEqual(mf["name"], "larp-qa-command-center")
+                self.assertEqual(mf["version"], "0.4.1")
+                self.assertEqual(mf["start_with"], "/api/agent/snapshot")
+                self.assertEqual(len(mf["tools"]), 12)
+                self.assertEqual(mf["endpoints"]["copy_lint"], "POST /api/copy-lint")
+
+                for snap_path in ("/api/agent/snapshot", "/api/snapshot"):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}{snap_path}", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        sn = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(sn["ok"])
+                    self.assertEqual(sn["status"], "ok")
+                    self.assertIsInstance(sn["needs_attention"], int)
+                    self.assertGreaterEqual(sn["summary"]["runs_count"], 1)
+                    self.assertIn("broken_seals", sn["summary"])
+                    self.assertIn("visual_inbox_open", sn["summary"])
+                    self.assertIsInstance(sn["active_runs"], list)
+                    self.assertIsInstance(sn["alerts"], list)
+
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/agent/snapshot",
+                    headers={"Host": f"evil.example:{port}"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
             finally:
                 srv.shutdown()
                 srv.server_close()

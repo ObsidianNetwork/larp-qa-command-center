@@ -23,6 +23,7 @@ from larp_qa import (
     __version__,
     bisect,
     copilot,
+    mcp_server,
     pass_viewer,
     pr_watch,
     presentmon,
@@ -270,6 +271,116 @@ def make_server(
             hp = by_name.get(bp.name.lower(), h_shots[-1])
         return bp, hp
 
+    def _build_agent_manifest() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "schema_version": 1,
+            "name": "larp-qa-command-center",
+            "domain": "larp_qa",
+            "version": __version__,
+            "start_with": "/api/agent/snapshot",
+            "mcp": {
+                "transports": ["stdio"],
+                "command": "python -B -m larp_qa.cli mcp",
+                "tool_count": len(mcp_server.TOOLS),
+            },
+            "endpoints": {
+                "manifest": "GET /api/agent/manifest",
+                "snapshot": "GET /api/agent/snapshot",
+                "health": "GET /api/health",
+                "compare": "GET /api/compare",
+                "copy_lint": "POST /api/copy-lint",
+                "pr_watch": "GET /api/pr-watch",
+                "pr_watch_refresh": "POST /api/pr-watch/refresh",
+                "visual_inbox": "GET /api/visual-inbox",
+                "visual_gate": "GET /api/visual",
+                "passes": "GET /api/passes",
+                "events": "GET /api/events",
+            },
+            "tools": [
+                {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "input_schema": t.get("inputSchema") or {},
+                }
+                for t in mcp_server.TOOLS
+            ],
+        }
+
+    def _build_agent_snapshot() -> dict[str, Any]:
+        builds = collect_builds(root)
+        runs = collect_runs(root, rroot, croot)
+        pw = pr_watch.load_cached_pr_watch()
+        open_inbox = vis_inbox.list_items(status="open", mode="all", limit=100)
+        with state_lock:
+            copilot_busy = bool(copilot_state["busy"])
+
+        alerts: list[dict[str, Any]] = []
+        broken_seals = 0
+        for b in builds:
+            if not b.get("ok"):
+                broken_seals += 1
+                alerts.append({
+                    "severity": "bad",
+                    "source": "seal",
+                    "message": f"Seal broken on {b.get('tag') or 'build'}",
+                })
+        for it in (pw.get("attention") or []):
+            reasons_txt = ", ".join(str(r) for r in (it.get("reasons") or []))
+            alerts.append({
+                "severity": "high" if it.get("priority") == "high" else "warn",
+                "source": "pr_watch",
+                "message": f"{pw.get('repo') or 'repo'}#{it.get('number')}: {reasons_txt}",
+            })
+        inbox_open = len(open_inbox)
+        if inbox_open > 0:
+            alerts.append({
+                "severity": "info",
+                "source": "visual_inbox",
+                "message": f"{inbox_open} open visual inbox item(s)",
+            })
+
+        pr_att = int(pw.get("attention_count") or 0)
+        needs_attention = broken_seals + pr_att + inbox_open
+        active_runs = [
+            {
+                "build": r.get("build"),
+                "run": r.get("run"),
+                "verdict": r.get("verdict"),
+                "frames": (r.get("presentmon") or {}).get("frames"),
+                "fps_mean": (r.get("presentmon") or {}).get("fps_mean"),
+                "telemetry_source": (r.get("presentmon") or {}).get("telemetry_source"),
+            }
+            for r in runs[:15]
+        ]
+        return {
+            "ok": True,
+            "status": "ok",
+            "service": "larp-qa-command-center",
+            "domain": "larp_qa",
+            "version": __version__,
+            "needs_attention": needs_attention,
+            "active_count": len(active_runs),
+            "summary": {
+                "builds_count": len(builds),
+                "broken_seals": broken_seals,
+                "runs_count": len(runs),
+                "copilot_busy": copilot_busy,
+                "pr_attention": pr_att,
+                "visual_inbox_open": inbox_open,
+            },
+            "alerts": alerts,
+            "active_runs": active_runs,
+            "endpoints": {
+                "manifest": "/api/agent/manifest",
+                "snapshot": "/api/agent/snapshot",
+                "health": "/api/health",
+                "copy_lint": "/api/copy-lint",
+                "pr_watch": "/api/pr-watch",
+                "visual_inbox": "/api/visual-inbox",
+            },
+        }
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -322,6 +433,10 @@ def make_server(
                 self._send_static("styles.css", "text/css; charset=utf-8")
             elif p == "/api/health":
                 self._send_json(HTTPStatus.OK, {"ok": True, "version": __version__, "mode": "localhost", "builds_dir": root.name})
+            elif p == "/api/agent/manifest":
+                self._send_json(HTTPStatus.OK, _build_agent_manifest())
+            elif p in ("/api/agent/snapshot", "/api/snapshot"):
+                self._send_json(HTTPStatus.OK, _build_agent_snapshot())
             elif p == "/api/builds":
                 self._send_json(HTTPStatus.OK, {"ok": True, "builds": collect_builds(root)})
             elif p == "/api/runs":
