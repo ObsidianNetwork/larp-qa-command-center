@@ -1087,7 +1087,7 @@ class TestLarpQaStandalone(unittest.TestCase):
 
             # MCP stdio JSON-RPC checks (12 tools in 8..12)
             init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.2")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.3")
             list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
             self.assertGreaterEqual(len(tool_names), 8)
@@ -1379,6 +1379,74 @@ class TestLarpQaStandalone(unittest.TestCase):
             self.assertFalse(mcp_json["ok"])
             self.assertIn("au_spelling", mcp_json["counts_by_category"])
             self.assertIn("banned_scale_claim", mcp_json["counts_by_category"])
+
+    def test_v033_wave11_passes_dedup_sendprep_override_and_dwm_etw(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. passes_now deduplicates targets (unique paths list)
+            cap_dir = root / "sceneA" / "captures"
+            cap_dir.mkdir(parents=True)
+            res_sub = copilot.trigger_passes_now(cap_dir)
+            self.assertEqual(len(res_sub["paths"]), 1)
+            res_parent = copilot.trigger_passes_now(root / "sceneA")
+            self.assertTrue(res_parent["auto_detected_captures"])
+            self.assertEqual(len(res_parent["paths"]), 2)
+            self.assertEqual(len(set(res_parent["paths"])), 2)
+
+            # 2. sendprep net-frame-win overlap rule: PASS (KEEP) when p95 <= base & all scenes win >= 2x
+            comp_win = {
+                "ok": True,
+                "base": {"fps_mean": 40.0, "ft_p50_ms": 25.0, "cpu_busy_med_ms": 12.0, "gpu_busy_med_ms": 20.0},
+                "head": {"fps_mean": 47.0, "ft_p50_ms": 21.0, "cpu_busy_med_ms": 12.5, "gpu_busy_med_ms": 18.8},
+                "delta": {"ft_p50_ms": -4.0, "cpu_busy_med_ms": 0.5, "gpu_busy_med_ms": -1.2},
+                "scenes": {
+                    "s1": {"delta": {"ft_p50_ms": -3.5, "gpu_busy_med_ms": -1.1}},
+                    "s2": {"delta": {"ft_p50_ms": -4.2, "gpu_busy_med_ms": -1.3}},
+                },
+                "play_log": {
+                    "base": {"frame_3d": {"prep_3d_med_ms": 6.0, "prep_3d_p95_ms": 10.0}, "pipelines": {"shader_cache_misses": 0}},
+                    "head": {"frame_3d": {"prep_3d_med_ms": 6.7, "prep_3d_p95_ms": 8.2}, "pipelines": {"shader_cache_misses": 0}},
+                    "delta": {"prep_3d_med_ms": 0.7, "shared_3d_med_mb": 0.0, "shared_max_mb": 0.0},
+                    "decomposition": {"delta_non_prep_cpu_ms": -0.2},
+                },
+                "warnings": [],
+            }
+            v_win = bisect.evaluate_ab_verdict(comp_win)
+            self.assertEqual(v_win["verdict"], "KEEP")
+            self.assertFalse(v_win["hold"])
+            self.assertIn("PREP_OVERLAP_NET_WIN", [w["code"] for w in v_win["warnings"]])
+
+            # Negative: prep_3d_p95 regresses -> still HOLD
+            comp_reg_p95 = json.loads(json.dumps(comp_win))
+            comp_reg_p95["play_log"]["head"]["frame_3d"]["prep_3d_p95_ms"] = 12.5
+            v_hold = bisect.evaluate_ab_verdict(comp_reg_p95)
+            self.assertEqual(v_hold["verdict"], "HOLD")
+            self.assertTrue(v_hold["hold"])
+
+            # 3. DWM_ETW_SLEEP_GAPS warning when PresentMon shows ETW coalesced gaps while play.log is steady
+            b_run = root / "dwm_base"
+            h_run = root / "dwm_head"
+            b_run.mkdir()
+            h_run.mkdir()
+            clean_csv = "CPUStartTime,FrameTime,CPUBusy,GPUBusy\n0.0,16.0,5.0,12.0\n16.0,16.0,5.0,12.0\n"
+            coalesced_csv = (
+                "CPUStartTime,FrameTime,CPUBusy,GPUBusy\n"
+                "0.0,260.0,5.0,12.0\n260.0,260.0,5.0,12.0\n520.0,260.0,5.0,12.0\n780.0,980.0,5.0,12.0\n"
+            )
+            steady_log = (
+                "2026-12-08T08:00:00Z 45.0 fps, 22.2 ms/frame (3.0 ms preparing: copies 0.2 ms 1 MB; 1.0 ms on the GPU; 0.1 ms copying back 0 MB), 500 draws/frame; dropped per frame: 0.0 without a host pipeline (0 being made), 0 indirect executions\n"
+                "2026-12-08T08:00:01Z 45.0 fps, 22.2 ms/frame (3.0 ms preparing: copies 0.2 ms 1 MB; 1.0 ms on the GPU; 0.1 ms copying back 0 MB), 500 draws/frame; dropped per frame: 0.0 without a host pipeline (0 being made), 0 indirect executions\n"
+            )
+            (b_run / "presentmon.csv").write_text(clean_csv, encoding="utf-8")
+            (h_run / "presentmon.csv").write_text(coalesced_csv, encoding="utf-8")
+            (b_run / "play.log").write_text(steady_log, encoding="utf-8")
+            (h_run / "play.log").write_text(steady_log, encoding="utf-8")
+            comp_dwm = presentmon.compare_runs(b_run, h_run)
+            dwm_warns = [w for w in comp_dwm["warnings"] if w["code"] == "DWM_ETW_SLEEP_GAPS"]
+            self.assertEqual(len(dwm_warns), 1)
+            self.assertEqual(dwm_warns[0]["side"], "head")
+            self.assertIn("DWM_ETW_SLEEP_GAPS", presentmon.format_compare_markdown(comp_dwm))
 
 
 if __name__ == "__main__":

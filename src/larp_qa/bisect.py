@@ -31,6 +31,8 @@ class VerdictPolicy:
     max_cpu_busy_delta_ms: float = 1.5
     max_gpu_busy_delta_ms: float = 1.5
     max_prep_delta_ms: float = 0.5
+    allow_prep_overlap_override: bool = True
+    prep_overlap_min_gain_ratio: float = 2.0
     max_non_prep_cpu_delta_ms: float = 1.5
     max_shared_mb_delta: float = 64.0
     max_cache_misses: int = 0
@@ -64,6 +66,7 @@ def evaluate_ab_verdict(
         return {"verdict": "INCONCLUSIVE", "hold": True, "reasons": ["missing_or_empty_presentmon_frames"], "policy": asdict(pol)}
 
     reasons: list[str] = []
+    extra_warnings: list[dict[str, Any]] = list(comp.get("warnings") or [])
     b, h, d = comp["base"], comp["head"], comp["delta"]
 
     b_fps = b.get("fps_mean")
@@ -86,9 +89,45 @@ def evaluate_ab_verdict(
     dec = pl.get("decomposition") or {}
     hp = (pl.get("head") or {}).get("pipelines") or {}
 
+    bf = (pl.get("base") or {}).get("frame_3d") or {}
+    hf = (pl.get("head") or {}).get("frame_3d") or {}
     d_prep = pd.get("prep_3d_med_ms")
     if d_prep is not None and float(d_prep) > pol.max_prep_delta_ms:
-        reasons.append(f"prep_3d_med_delta={float(d_prep):+.2f}ms > {pol.max_prep_delta_ms:+.2f}ms")
+        prep_val = float(d_prep)
+        d_ft_p50 = d.get("ft_p50_ms")
+        b_p95 = bf.get("prep_3d_p95_ms")
+        h_p95 = hf.get("prep_3d_p95_ms")
+        p95_ok = (b_p95 is None or h_p95 is None or float(h_p95) <= float(b_p95))
+        scenes_map = comp.get("scenes") or {}
+        scenes_ok = True
+        if scenes_map:
+            for sc in scenes_map.values():
+                sd = sc.get("delta") or {}
+                s_ft = sd.get("ft_p50_ms")
+                s_gpu = sd.get("gpu_busy_med_ms")
+                if s_ft is None or float(s_ft) >= 0.0 or s_gpu is None or float(s_gpu) >= 0.0:
+                    scenes_ok = False
+                    break
+        overlap_win = (
+            pol.allow_prep_overlap_override
+            and p95_ok
+            and d_ft_p50 is not None
+            and float(d_ft_p50) <= -pol.prep_overlap_min_gain_ratio * prep_val
+            and d_gpu is not None
+            and float(d_gpu) < 0.0
+            and scenes_ok
+        )
+        if overlap_win:
+            extra_warnings.append({
+                "code": "PREP_OVERLAP_NET_WIN",
+                "severity": "info",
+                "detail": (
+                    f"prep_3d_med {prep_val:+.2f}ms offset by net win "
+                    f"(ft_p50 {float(d_ft_p50):+.2f}ms, gpu_busy {float(d_gpu):+.2f}ms, prep_p95 non-regressing)"
+                ),
+            })
+        else:
+            reasons.append(f"prep_3d_med_delta={prep_val:+.2f}ms > {pol.max_prep_delta_ms:+.2f}ms")
 
     d_non_prep = dec.get("delta_non_prep_cpu_ms")
     if d_non_prep is not None and float(d_non_prep) > pol.max_non_prep_cpu_delta_ms:
@@ -118,7 +157,7 @@ def evaluate_ab_verdict(
         "verdict": verdict,
         "hold": bool(reasons),
         "reasons": reasons,
-        "warnings": list(comp.get("warnings") or []),
+        "warnings": extra_warnings,
         "policy": asdict(pol),
     }
 

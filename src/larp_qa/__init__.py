@@ -1,3 +1,3 @@
 """larp-qa-command-center: title-agnostic QA CLI & localhost dashboard for larpcity/larp."""
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"

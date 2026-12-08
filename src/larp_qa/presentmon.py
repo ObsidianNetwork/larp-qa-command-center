@@ -337,6 +337,31 @@ def compare_runs(
                 ),
             })
 
+    for side_label, pm_sum, pl_sum in (("base", base, b_log), ("head", head, h_log)):
+        if not pm_sum.get("frames") or not (isinstance(pl_sum, dict) and pl_sum.get("present")):
+            continue
+        f3d = pl_sum.get("frame_3d") or {}
+        steady_n = int((pl_sum.get("samples") or {}).get("steady_3d_frames") or 0)
+        pl_fps = f3d.get("fps_med")
+        pl_ms = f3d.get("ms_med")
+        if steady_n <= 0 or pl_fps is None or pl_ms is None or float(pl_fps) < 10.0 or float(pl_ms) >= 120.0:
+            continue
+        ft_max = float(pm_sum.get("ft_max_ms") or 0.0)
+        st150 = int(pm_sum.get("stalls_150ms") or 0)
+        ft_p50 = float(pm_sum.get("ft_p50_ms") or 0.0)
+        pm_fps = float(pm_sum.get("fps_mean") or 0.0)
+        if ft_max >= 900.0 or (st150 >= 3 and (ft_p50 >= 150.0 or pm_fps < float(pl_fps) * 0.6)):
+            warnings.append({
+                "code": "DWM_ETW_SLEEP_GAPS",
+                "severity": "warn",
+                "side": side_label,
+                "detail": (
+                    f"{side_label} PresentMon shows ETW coalescing/sleep gaps "
+                    f"(ft_max={ft_max:.1f}ms, stalls_150={st150}, pm_fps={pm_fps:.2f}) "
+                    f"while play.log steady-3D holds {float(pl_fps):.2f} fps ({float(pl_ms):.2f}ms)."
+                ),
+            })
+
     return {
         "ok": base["frames"] > 0 and head["frames"] > 0,
         "window": {"from_s": from_s, "to_s": to_s},

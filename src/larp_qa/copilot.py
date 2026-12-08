@@ -522,12 +522,19 @@ def write_live_ctrl(data_dir: str | Path, settings: dict[str, Any]) -> dict[str,
 
 def trigger_passes_now(capture_dir: str | Path) -> dict[str, Any]:
     """Write `passes_now` trigger file(s), auto-detecting `<scene>/captures/` when present."""
-    cdir = Path(capture_dir)
+    cdir = Path(capture_dir).resolve()
     cdir.mkdir(parents=True, exist_ok=True)
     ts = _utc_now()
-    cap_sub = cdir / "captures"
+    cap_sub = (cdir / "captures").resolve()
     auto_detected = cdir.name.lower() != "captures" and cap_sub.is_dir()
-    targets: list[Path] = [cap_sub, cdir] if auto_detected else [cdir]
+    raw_targets: list[Path] = [cap_sub, cdir] if auto_detected else [cdir]
+    targets: list[Path] = []
+    seen: set[str] = set()
+    for tdir in raw_targets:
+        key = os.path.normcase(str(tdir.resolve()))
+        if key not in seen:
+            seen.add(key)
+            targets.append(tdir)
     written: list[str] = []
     for tdir in targets:
         trig = tdir / "passes_now"
