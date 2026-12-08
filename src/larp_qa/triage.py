@@ -41,6 +41,7 @@ _CRASH_RE = re.compile(
     re.IGNORECASE,
 )
 _DRED_OP_RE = re.compile(r"\bbreadcrumb(?:_op)?\s*[=:]\s*(\d+)\b", re.IGNORECASE)
+_ADVISORY_LINE_RE = re.compile(r"\[advisor\]|\blarp_gpu::advisor\b", re.IGNORECASE)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -63,9 +64,10 @@ def triage_run(run_dir: str | Path) -> dict[str, Any]:
     if play_log.is_file():
         for ln in play_log.read_text(encoding="utf-8", errors="replace").splitlines():
             clean = _ANSI_RE.sub("", ln).strip()
-            m_cr = _CRASH_RE.search(clean)
-            if m_cr and len(crashes) < 10:
-                crashes.append(m_cr.group(0))
+            if not _ADVISORY_LINE_RE.search(clean):
+                m_cr = _CRASH_RE.search(clean)
+                if m_cr and len(crashes) < 10:
+                    crashes.append(m_cr.group(0))
             for m_op in _DRED_OP_RE.finditer(clean):
                 code = int(m_op.group(1))
                 dred_ops.append({"code": code, "name": decode_dred_op(code)})

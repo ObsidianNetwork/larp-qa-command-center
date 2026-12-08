@@ -1087,7 +1087,7 @@ class TestLarpQaStandalone(unittest.TestCase):
 
             # MCP stdio JSON-RPC checks (12 tools in 8..12)
             init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.5")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.6")
             list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
             self.assertGreaterEqual(len(tool_names), 8)
@@ -1696,6 +1696,93 @@ class TestLarpQaStandalone(unittest.TestCase):
             us_rows = presentmon.load_presentmon_csv(mh_us_csv)
             self.assertAlmostEqual(float(us_rows[-1]["s"]), 0.78, places=2)
             self.assertEqual(presentmon.summarize_run(mh_us_csv, from_s=0.4)["frames"], 20)
+
+    def test_v036_lm1_advisor_triage_mangohud_vram_and_flat_builds_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. triage_run ignores benign [advisor] 0x887A0005 advice lines while catching real crashes
+            adv_run = root / "adv_run"
+            adv_run.mkdir()
+            (adv_run / "play.log").write_text(
+                "2026-12-08T12:00:00Z INFO larp_gpu::advisor: [advisor] NVIDIA 512 MiB shader heap prevents 0x887A0005 (DXGI_ERROR_DEVICE_REMOVED)\n"
+                "2026-12-08T12:00:02Z INFO larp_gpu::host: 50.0 fps, 20.0 ms/frame\n",
+                encoding="utf-8",
+            )
+            tr_adv = triage.triage_run(adv_run)
+            self.assertEqual(tr_adv["verdict"], "PASS")
+            self.assertEqual(tr_adv["crash_count"], 0)
+
+            real_crash = root / "crash_run"
+            real_crash.mkdir()
+            (real_crash / "play.log").write_text(
+                "2026-12-08T12:00:00Z INFO larp_gpu::advisor: [advisor] clean startup check 0x887A0005\n"
+                "2026-12-08T12:01:00Z ERROR larp_gpu::queue: Wait failed with 0x887A0005 (DXGI_ERROR_DEVICE_REMOVED)\n",
+                encoding="utf-8",
+            )
+            tr_crash = triage.triage_run(real_crash)
+            self.assertEqual(tr_crash["verdict"], "FAIL")
+            self.assertEqual(tr_crash["crash_count"], 1)
+
+            # 2. MangoHud summarize_run populates telemetry_source + mangohud VRAM/RAM/load/temp/power (GiB -> MB normalization)
+            mh_dir = root / "mh_vram"
+            mh_dir.mkdir()
+            (mh_dir / "mangohud.csv").write_text(
+                "os,cpu,gpu,ram,kernel,driver,cpuscheduler\n"
+                "CachyOS Linux,Ryzen 7 7800X3D,RTX 3080,32853864,6.12.1,NVIDIA 620,scx_lavd\n"
+                "fps,frametime,cpu_load,gpu_load,gpu_vram_used,ram_used,gpu_temp,gpu_power,elapsed\n"
+                "50.0,20.0,32.0,91.0,6.5,14.0,66,240,1000000000\n"
+                "50.0,20.0,34.0,93.0,7.0,15.0,68,260,1020000000\n",
+                encoding="utf-8",
+            )
+            mh_sum = presentmon.summarize_run(mh_dir)
+            self.assertEqual(mh_sum["telemetry_source"], "mangohud")
+            mh_meta = mh_sum["mangohud"]
+            self.assertAlmostEqual(mh_meta["gpu_load_med_pct"], 92.0, places=1)
+            self.assertAlmostEqual(mh_meta["cpu_load_med_pct"], 33.0, places=1)
+            self.assertAlmostEqual(mh_meta["vram_used_mb_max"], 7168.0, places=1)
+            self.assertAlmostEqual(mh_meta["ram_used_mb_max"], 15360.0, places=1)
+            self.assertAlmostEqual(mh_meta["gpu_temp_med_c"], 67.0, places=1)
+            self.assertAlmostEqual(mh_meta["gpu_power_med_w"], 250.0, places=1)
+            self.assertEqual(mh_meta["system_info"]["gpu"], "RTX 3080")
+
+            # PresentMon retains telemetry_source="presentmon" without mangohud block
+            pm_dir = root / "pm_clean"
+            pm_dir.mkdir()
+            (pm_dir / "presentmon.csv").write_text(
+                "CPUStartTime,FrameTime,CPUBusy,GPUBusy\n0.0,20.0,5.0,15.0\n20.0,20.0,5.0,15.0\n",
+                encoding="utf-8",
+            )
+            pm_sum = presentmon.summarize_run(pm_dir)
+            self.assertEqual(pm_sum["telemetry_source"], "presentmon")
+            self.assertNotIn("mangohud", pm_sum)
+
+            # 3. Dashboard flat builds_dir (larp-bin/larp-seal.json + larp-bin/runs/*) discovery & /api/builds
+            import hashlib
+            flat_dir = root / "larp-bin"
+            (flat_dir / "bin").mkdir(parents=True)
+            exe_bytes = b"clean-flat-exe"
+            exe_path = flat_dir / "bin" / "larp.exe"
+            exe_path.write_bytes(exe_bytes)
+            sha = hashlib.sha256(exe_bytes).hexdigest()
+            (flat_dir / "larp-seal.json").write_text(
+                json.dumps({"tag": "flat-build-1", "commit_sha": "abc1234", "executable_sha256": sha}),
+                encoding="utf-8",
+            )
+            run1 = flat_dir / "runs" / "r1"
+            run1.mkdir(parents=True)
+            (run1 / "play.log").write_text("2026-12-08T12:00:00Z INFO gpu: [advisor] 0x887A0005\n", encoding="utf-8")
+            (run1 / "presentmon.csv").write_text("CPUStartTime,FrameTime,CPUBusy,GPUBusy\n0.0,20.0,5.0,15.0\n", encoding="utf-8")
+
+            builds = dash_server.collect_builds(flat_dir)
+            self.assertEqual(len(builds), 1)
+            self.assertEqual(builds[0]["tag"], "flat-build-1")
+            self.assertTrue(builds[0]["ok"])
+
+            runs = dash_server.collect_runs(flat_dir)
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(runs[0]["build"], "flat-build-1")
+            self.assertEqual(runs[0]["verdict"], "PASS")
 
 
 if __name__ == "__main__":

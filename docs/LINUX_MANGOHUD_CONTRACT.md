@@ -1,4 +1,4 @@
-# Linux MangoHud CSV & `v0.3.5` Cross-Platform Contract
+# Linux MangoHud CSV & `v0.3.6` Cross-Platform Contract
 
 This document defines the clean-room telemetry ingestion, dashboard, POSIX launcher, and MCP schema contract for Linux (`feat/linux-mangohud-support`, targeting `v0.3.5`).
 
@@ -20,7 +20,7 @@ Run directories and batch inputs must accept PresentMon and MangoHud CSVs interc
 
 - **Preamble skipping:** MangoHud logs may start with a 2-line system-info metadata block (`os,cpu,gpu,ram,kernel,driver,...`). Parse that metadata into an optional `system_info` dict and locate the actual frame-table CSV header dynamically rather than assuming line 1.
 - **Frame time (`ft`, ms):** Read `frametime` in milliseconds (`ms`). Fall back to `1000.0 / fps` only when `frametime` is absent and `fps > 0`.
-- **Timestamps (`s`, seconds):** Convert MangoHud `elapsed` from microseconds (`us`) to seconds (`/ 1e6`) relative to sample 0. Fall back to cumulative `frametime / 1000.0` if `elapsed` is absent or non-monotonic.
+- **Timestamps (`s`, seconds):** Convert live MangoHud `elapsed` from nanoseconds (`ns`, `/ 1e9`) — while auto-detecting microseconds (`us`, `/ 1e6`), milliseconds (`ms`, `/ 1e3`), and seconds (`s`, `1.0`) — relative to sample 0. Fall back to cumulative `frametime / 1000.0` if `elapsed` is absent or non-monotonic.
 - **CPU / GPU busy semantics:** Do **not** fabricate `CPUBusy` or `GPUBusy` (`cpu_busy_med_ms` / `gpu_busy_med_ms`) from percentage utilization (`cpu_load` / `gpu_load`). Leave `cpu` and `gpu` as `None` when not measured in milliseconds so `evaluate_ab_verdict` and `non_prep_cpu_ms` remain uncorrupted.
 
 ## 3. Backward-Compatible Summary & Comparison Output
@@ -52,7 +52,7 @@ Preserve all existing top-level keys returned by `summarize_rows`, `summarize_ru
 
 Before merging `feat/linux-mangohud-support`:
 
-1. Synthetic clean-room unit tests covering preamble skipping, `elapsed` `us -> s`, `frametime` stats, 4-scene batch compare, and `GET /api/compare` Markdown output.
+1. Synthetic clean-room unit tests covering preamble skipping, `elapsed` `ns`/`us` -> `s`, `frametime` stats, `mangohud` VRAM/RAM/load summary, 4-scene batch compare, and `GET /api/compare` Markdown output.
 2. `PYTHONPATH=src python -B -m pytest -v tests` passes (`0` failures).
 3. `node --check src/larp_qa/dashboard/static/app.js` exits `0`.
 4. `PYTHONPATH=src python -B -m larp_qa.cli scrub-check . --json` reports `ok: true, violation_count: 0` (zero real `/home/<username>/` paths, zero binaries, zero real game screenshots).

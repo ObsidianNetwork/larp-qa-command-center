@@ -96,8 +96,17 @@ def collect_builds(builds_dir: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     if not builds_dir.is_dir():
         return out
-    for sf in sorted(builds_dir.glob("*/larp-seal.json")):
-        bdir = sf.parent
+    seal_files: list[Path] = []
+    root_seal = builds_dir / "larp-seal.json"
+    if root_seal.is_file():
+        seal_files.append(root_seal)
+    seal_files.extend(sorted(builds_dir.glob("*/larp-seal.json")))
+    seen_dirs: set[Path] = set()
+    for sf in seal_files:
+        bdir = sf.parent.resolve()
+        if bdir in seen_dirs:
+            continue
+        seen_dirs.add(bdir)
         sig = _dir_sig(bdir)
         with _CACHE_LOCK:
             cached = _BUILD_CACHE.get(bdir)
@@ -120,6 +129,20 @@ def collect_builds(builds_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _flat_root_build_names(builds_dir: Path) -> tuple[str, ...]:
+    root_seal = builds_dir / "larp-seal.json"
+    if not root_seal.is_file():
+        return ()
+    names = [builds_dir.name]
+    try:
+        tag = json.loads(root_seal.read_text(encoding="utf-8", errors="replace")).get("tag")
+        if isinstance(tag, str) and tag.strip() and tag.strip() not in names:
+            names.insert(0, tag.strip())
+    except (OSError, json.JSONDecodeError):
+        pass
+    return tuple(names)
+
+
 def collect_runs(
     builds_dir: Path,
     runs_dir: Path | None = None,
@@ -128,6 +151,11 @@ def collect_runs(
     out: list[dict[str, Any]] = []
     sources: list[tuple[str, Path]] = []
     if builds_dir.is_dir():
+        flat_names = _flat_root_build_names(builds_dir)
+        if flat_names and (builds_dir / "runs").is_dir():
+            for rdir in sorted((builds_dir / "runs").iterdir()):
+                if rdir.is_dir():
+                    sources.append((flat_names[0], rdir))
         for rdir in sorted(builds_dir.glob("*/runs/*")):
             if rdir.is_dir():
                 sources.append((rdir.parent.parent.name, rdir))
@@ -200,6 +228,10 @@ def make_server(
         cand = (root / build / "runs" / run).resolve()
         if cand.is_relative_to(root) and cand.is_dir():
             return cand
+        if build in _flat_root_build_names(root):
+            cand_flat = (root / "runs" / run).resolve()
+            if cand_flat.is_relative_to(root) and cand_flat.is_dir():
+                return cand_flat
         if build == "_copilot":
             cand2 = (croot / run).resolve()
             if cand2.is_relative_to(croot) and cand2.is_dir():

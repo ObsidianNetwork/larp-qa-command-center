@@ -186,8 +186,13 @@ def find_presentmon_csv(run_or_csv: str | Path) -> Path:
     raise FileNotFoundError(f"no PresentMon or MangoHud CSV found for {p}")
 
 
-def _load_mangohud_rows(reader: Any, headers: list[str]) -> list[dict[str, float | None]]:
-    """Parse MangoHud telemetry rows into normalized `{t, ft, cpu, gpu}` records."""
+def _load_mangohud_rows(
+    reader: Any,
+    headers: list[str],
+    *,
+    collect_extras: bool = False,
+) -> tuple[list[dict[str, float | None]], list[dict[str, float | None]]]:
+    """Parse MangoHud telemetry rows into normalized `{t, ft, cpu, gpu}` records and optional aux samples."""
     col_idx: dict[str, int] = {}
     for idx, name in enumerate(headers):
         key = name.lower()
@@ -197,10 +202,18 @@ def _load_mangohud_rows(reader: Any, headers: list[str]) -> list[dict[str, float
     ft_key = "frametime" if "frametime" in col_idx else ("frame_time" if "frame_time" in col_idx else None)
     has_fps = "fps" in col_idx
     if ft_key is None and not has_fps:
-        return []
+        return [], []
     elapsed_idx = col_idx.get("elapsed")
+    aux_cols = {
+        "cpu_load": col_idx.get("cpu_load"),
+        "gpu_load": col_idx.get("gpu_load"),
+        "vram_raw": col_idx.get("gpu_vram_used") if "gpu_vram_used" in col_idx else col_idx.get("vram_used"),
+        "ram_raw": col_idx.get("ram_used"),
+        "gpu_temp": col_idx.get("gpu_temp"),
+        "gpu_power": col_idx.get("gpu_power"),
+    }
 
-    samples: list[tuple[float, float | None]] = []
+    samples: list[tuple[float, float | None, dict[str, float | None]]] = []
     for raw_row in reader:
         if not raw_row or not any(c.strip() for c in raw_row):
             continue
@@ -217,21 +230,28 @@ def _load_mangohud_rows(reader: Any, headers: list[str]) -> list[dict[str, float
         elapsed_val: float | None = None
         if elapsed_idx is not None and elapsed_idx < len(raw_row):
             elapsed_val = _float_or_none(raw_row[elapsed_idx].strip())
-        samples.append((ft, elapsed_val))
+        aux: dict[str, float | None] = {}
+        if collect_extras:
+            for ak, aidx in aux_cols.items():
+                if aidx is not None and aidx < len(raw_row):
+                    aux[ak] = _float_or_none(raw_row[aidx].strip())
+                else:
+                    aux[ak] = None
+        samples.append((ft, elapsed_val, aux))
 
     if not samples:
-        return []
+        return [], []
 
     use_elapsed = (
         elapsed_idx is not None
         and len(samples) >= 2
-        and all(e is not None for _, e in samples)
+        and all(e is not None for _, e, _ in samples)
     )
     if use_elapsed:
-        es = [float(e) for _, e in samples if e is not None]
+        es = [float(e) for _, e, _ in samples if e is not None]
         if all(b >= a for a, b in zip(es, es[1:])) and es[-1] > es[0]:
             de = es[-1] - es[0]
-            dft_s = sum(ft for ft, _ in samples[:-1]) / 1000.0
+            dft_s = sum(ft for ft, _, _ in samples[:-1]) / 1000.0
             if dft_s > 0.0:
                 ratio = de / dft_s
                 if ratio >= 1e8:
@@ -244,27 +264,82 @@ def _load_mangohud_rows(reader: Any, headers: list[str]) -> list[dict[str, float
                     e_div = 1.0
             else:
                 e_div = 1_000_000_000.0 if es[-1] > 1e8 else (1_000_000.0 if es[-1] > 1e5 else 1.0)
-            return [{"t": e / e_div, "ft": ft, "cpu": None, "gpu": None} for (ft, _), e in zip(samples, es)]
+            base_rows = [{"t": e / e_div, "ft": ft, "cpu": None, "gpu": None} for (ft, _, _), e in zip(samples, es)]
+            return base_rows, [aux for _, _, aux in samples]
 
     rows: list[dict[str, float | None]] = []
     cum_s = 0.0
-    for ft, _ in samples:
+    for ft, _, _ in samples:
         rows.append({"t": cum_s, "ft": ft, "cpu": None, "gpu": None})
         cum_s += ft / 1000.0
-    return rows
+    return rows, [aux for _, _, aux in samples]
 
 
-def load_presentmon_csv(path: str | Path) -> list[dict[str, float | None]]:
-    """Parse a PresentMon 1.x / 2.x or MangoHud CSV into rows with `s` (sec), `ft`, `cpu`, `gpu` (ms)."""
+def _normalize_mh_mem_mb(vals: list[float], *, gib_cutoff: float = 128.0) -> list[float]:
+    if not vals:
+        return []
+    hi = max(vals)
+    if hi <= 0.0:
+        return [0.0 for _ in vals]
+    if hi >= 1_048_576.0:
+        return [v / 1_048_576.0 for v in vals]
+    if hi <= gib_cutoff:
+        return [v * 1024.0 for v in vals]
+    return vals
+
+
+def _summarize_mangohud_extras(
+    rows: list[dict[str, float | None]],
+    extras: list[dict[str, float | None]],
+    meta: dict[str, str],
+    *,
+    from_s: float = 0.0,
+    to_s: float | None = None,
+) -> dict[str, Any]:
+    win_ext = [
+        ext
+        for r, ext in zip(rows, extras)
+        if float(r.get("s") or 0.0) >= from_s and (to_s is None or float(r.get("s") or 0.0) <= to_s)
+    ]
+    cpu_loads = [float(x["cpu_load"]) for x in win_ext if x.get("cpu_load") is not None]
+    gpu_loads = [float(x["gpu_load"]) for x in win_ext if x.get("gpu_load") is not None]
+    vram_raw = [float(x["vram_raw"]) for x in win_ext if x.get("vram_raw") is not None]
+    ram_raw = [float(x["ram_raw"]) for x in win_ext if x.get("ram_raw") is not None]
+    gpu_temps = [float(x["gpu_temp"]) for x in win_ext if x.get("gpu_temp") is not None]
+    gpu_powers = [float(x["gpu_power"]) for x in win_ext if x.get("gpu_power") is not None]
+    vram_mb = _normalize_mh_mem_mb(vram_raw, gib_cutoff=128.0)
+    ram_mb = _normalize_mh_mem_mb(ram_raw, gib_cutoff=256.0)
+    return {
+        "gpu_load_med_pct": round(st.median(gpu_loads), 1) if gpu_loads else None,
+        "cpu_load_med_pct": round(st.median(cpu_loads), 1) if cpu_loads else None,
+        "vram_used_mb_med": round(st.median(vram_mb), 1) if vram_mb else None,
+        "vram_used_mb_max": round(max(vram_mb), 1) if vram_mb else None,
+        "ram_used_mb_med": round(st.median(ram_mb), 1) if ram_mb else None,
+        "ram_used_mb_max": round(max(ram_mb), 1) if ram_mb else None,
+        "gpu_temp_med_c": round(st.median(gpu_temps), 1) if gpu_temps else None,
+        "gpu_power_med_w": round(st.median(gpu_powers), 1) if gpu_powers else None,
+        "system_info": dict(meta),
+    }
+
+
+def _load_csv_bundle(
+    path: str | Path,
+    *,
+    collect_extras: bool = False,
+) -> tuple[str, dict[str, str], list[dict[str, float | None]], list[dict[str, float | None]]]:
     csv_path = find_presentmon_csv(path)
     rows: list[dict[str, float | None]] = []
+    extras: list[dict[str, float | None]] = []
+    source = "presentmon"
+    meta: dict[str, str] = {}
     with csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
         reader = csv.reader(fh)
-        is_mh, _, headers = _read_csv_preamble(reader)
+        is_mh, meta, headers = _read_csv_preamble(reader)
         if not headers:
-            return []
+            return ("mangohud" if is_mh else "presentmon"), meta, [], []
         if is_mh:
-            rows = _load_mangohud_rows(reader, headers)
+            source = "mangohud"
+            rows, extras = _load_mangohud_rows(reader, headers, collect_extras=collect_extras)
         else:
             cols = set(headers)
             if cols & {"CPUStartTimeInSeconds", "TimeInSeconds"}:
@@ -294,6 +369,12 @@ def load_presentmon_csv(path: str | Path) -> list[dict[str, float | None]]:
         t0 = float(rows[0]["t"] or 0.0)
         for r in rows:
             r["s"] = float(r["t"] or 0.0) - t0
+    return source, meta, rows, extras
+
+
+def load_presentmon_csv(path: str | Path) -> list[dict[str, float | None]]:
+    """Parse a PresentMon 1.x / 2.x or MangoHud CSV into rows with `s` (sec), `ft`, `cpu`, `gpu` (ms)."""
+    _, _, rows, _ = _load_csv_bundle(path, collect_extras=False)
     return rows
 
 
@@ -441,25 +522,45 @@ def summarize_run(
     from_s: float = 0.0,
     to_s: float | None = None,
 ) -> dict[str, Any]:
-    """Summarize a single PresentMon CSV or a multi-scene batch run directory."""
+    """Summarize a single PresentMon / MangoHud CSV or multi-scene batch run directory."""
     p = Path(run_or_csv)
     if p.is_dir():
         scene_csvs = discover_scene_csvs(p)
         if scene_csvs:
             scenes: dict[str, dict[str, Any]] = {}
             pooled_rows: list[dict[str, float | None]] = []
+            pooled_extras: list[dict[str, float | None]] = []
+            sources: set[str] = set()
+            first_meta: dict[str, str] = {}
             for sname, csv_p in scene_csvs.items():
-                rows = load_presentmon_csv(csv_p)
-                scenes[sname] = summarize_rows(rows, from_s=from_s, to_s=to_s)
-                for r in rows:
+                src, meta, rows, extras = _load_csv_bundle(csv_p, collect_extras=True)
+                sources.add(src)
+                if not first_meta and meta:
+                    first_meta = meta
+                sc_sum = summarize_rows(rows, from_s=from_s, to_s=to_s)
+                sc_sum["telemetry_source"] = src
+                if src == "mangohud":
+                    sc_sum["mangohud"] = _summarize_mangohud_extras(rows, extras, meta, from_s=from_s, to_s=to_s)
+                scenes[sname] = sc_sum
+                for idx_r, r in enumerate(rows):
                     s_val = float(r.get("s") or 0.0)
                     if s_val >= from_s and (to_s is None or s_val <= to_s):
                         pooled_rows.append({**r, "s": 0.0})
+                        if src == "mangohud" and idx_r < len(extras):
+                            pooled_extras.append(extras[idx_r])
             overall = summarize_rows(pooled_rows, from_s=0.0, to_s=None)
+            overall_src = "mangohud" if sources == {"mangohud"} else ("mixed" if len(sources) > 1 else (next(iter(sources)) if sources else "presentmon"))
+            overall["telemetry_source"] = overall_src
+            if pooled_extras and "mangohud" in sources:
+                overall["mangohud"] = _summarize_mangohud_extras(pooled_rows, pooled_extras, first_meta, from_s=0.0, to_s=None)
             overall["scene_count"] = len(scenes)
             overall["scenes"] = scenes
             return overall
-    summary = summarize_rows(load_presentmon_csv(p), from_s=from_s, to_s=to_s)
+    src, meta, rows, extras = _load_csv_bundle(p, collect_extras=True)
+    summary = summarize_rows(rows, from_s=from_s, to_s=to_s)
+    summary["telemetry_source"] = src
+    if src == "mangohud":
+        summary["mangohud"] = _summarize_mangohud_extras(rows, extras, meta, from_s=from_s, to_s=to_s)
     summary["scene_count"] = 0
     summary["scenes"] = {}
     return summary
