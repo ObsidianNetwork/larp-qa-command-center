@@ -1,6 +1,6 @@
-# larp-qa-command-center (`v0.3.9`)
+# larp-qa-command-center (`v0.4.0`)
 
-Title-agnostic QA CLI, PresentMon 2.x & Linux MangoHud CSV before/after comparator (with auto steady-3D phase-split windowing), `play.log` CPU/memory telemetry parser (`prep` vs `non_prep_cpu_ms`, `PREP_SHIFTED_OFF_TITLE_THREADS` & symmetric `NON_PREP_ARITHMETIC_SHIFT` advisories, and shared/VRAM creep), isolated `ab-compare` (with optional `A-B-A` bimodal control bracket) / `bisect` runner with `KEEP`/`HOLD`/`INCONCLUSIVE` verdicts, 4x nearest-neighbor zoomed visual diff & outside-git PR evidence packager, upstream GitHub `pr-watch`, clean-room `copy-lint`, 12-tool pure-stdlib MCP server, and a 5-tab Obsidian Mission Control localhost dashboard designed for `larpcity/larp` PR verification.
+Title-agnostic QA CLI, PresentMon 2.x & Linux MangoHud CSV before/after comparator (with auto steady-3D phase-split windowing), `play.log` CPU/memory telemetry parser (`prep` vs `non_prep_cpu_ms`, `PREP_SHIFTED_OFF_TITLE_THREADS` & symmetric `NON_PREP_ARITHMETIC_SHIFT` advisories, and shared/VRAM creep), isolated `ab-compare` (with optional `A-B-A` bimodal control bracket) / `bisect` runner with `KEEP`/`HOLD`/`INCONCLUSIVE` verdicts, cross-platform zero-D3D12-hook `visual-sidecar`, 4x nearest-neighbor zoomed visual diff & outside-git PR evidence packager, upstream GitHub `pr-watch` (prelude-resilient `gh` JSON parsing), clean-room `copy-lint` (`CLI`, `MCP`, and loopback `POST /api/copy-lint`), 12-tool pure-stdlib MCP server, and a 5-tab Obsidian Mission Control localhost dashboard designed for `larpcity/larp` PR verification.
 
 ## 1-Click Localhost Dashboard
 
@@ -13,10 +13,10 @@ Title-agnostic QA CLI, PresentMon 2.x & Linux MangoHud CSV before/after comparat
 # Opens on http://127.0.0.1:8765 (strict loopback-only; Host + same-origin POST + path-containment guards)
 ```
 
-### 5 Dashboard Tabs (`v0.3.9`)
+### 5 Dashboard Tabs (`v0.4.0`)
 1. **Builds & PR Watch** — Sealed `larp-seal.json` verifier (`SHA-256`, `mimalloc` policy, `shader-replace` count) plus cached/live upstream GitHub PR & issue review watcher (`larpcity/larp`) and worker/adapter topology panel.
 2. **Before / After Bench** — Interactive `GET /api/compare` (`from_s`, `to_s`, and `Auto Steady-3D` phase-split windowing) baseline-vs-head PresentMon/MangoHud + `play.log` comparator (`p50`/`p90`/`p99`/`p999`/`ft_max`, `prep_3d_med_ms`, `non_prep_cpu_ms`, `gpu_wait_3d_med_ms`, MangoHud GPU/VRAM/load telemetry, `PHASE_BLEND_DETECTED` alerts, steady/peak/creep `shared` & `card` MB, `KEEP`/`HOLD` verdict chips, SVG bar delta chart, and copy-paste Markdown PR table).
-3. **Visual Gate & Diff** — Numeric-sorted, boot-black-filtered Artifact `(A)`/`(B)`/`(C)` scores, thumbnail gallery with `10x` stretch toggle, and 4x nearest-neighbor zoomed side-by-side crop + `4x |delta|` heatmap + SSIM/PSNR diff viewer (`POST /api/visual-diff`).
+3. **Visual Gate & Diff** — Numeric-sorted, boot-black-filtered Artifact `(A)`/`(B)`/`(C)` scores, thumbnail gallery with `10x` stretch toggle, **PR-style A/B visual diff slider** (`Split Slider`, `Side-by-Side`, `Difference`, and `4x |delta|` heatmap + SSIM/PSNR via `/api/visual-diff` & `/api/visual-diff/raw-image`), and **Visual Annotation & Bug Inbox** (live sidecar + silent A-B-A captures, box/arrow/freehand canvas annotator, tags, `play.log`/build SHA/frame provenance via `/api/visual-inbox`).
 4. **Live Co-Pilot** — Non-intrusive live capture (`--stretch 1|5|10`, `--beep`), `BenchCtrlV2` pose/readiness flags (`offsets_verified`, `camera_settled`, `streaming_idle`), Waypoint JSON bookmarks (`/api/copilot/waypoints` & `/api/copilot/warp`), allowlisted `live_ctrl.ini` writer, `<100 ms` `passes_now` trigger, and SHA-256 verified fixture manager.
 5. **Pass Inspector** — Side-by-side raw vs intermediate buffer viewer (`PRB1`/`.raw`/`.png`: `raw`, `tonemap`, `heatmap`, `depth`, `mv`, `r11g11b10` `DXGI_FORMAT_R11G11B10_FLOAT` HDR) with a `1x`–`10x` stretch slider and shader-hash pass metadata table.
 
@@ -66,7 +66,10 @@ python -B -m larp_qa.cli fixture-list --fixtures-root <fixtures-dir> --json
 # Automated visual regression gate (numeric sort, dark-frame skip, (A)/(B)/(C) scorers)
 python -B -m larp_qa.cli visual-gate <run-dir> --max-images 5 --json
 
-# Sealed build verification, clean-room scrub check & PR/release copy lint
+# Cross-platform zero-D3D12-hook Visual QA sidecar (Windows GDI / Linux Wayland grim & X11; live overlay or silent A-B-A)
+python -B -m larp_qa.cli visual-sidecar --mode auto --scene night-shoreline --build-tag v0.4.0 --run-dir <run-dir> --oneshot --json
+
+# Sealed build verification, clean-room scrub check & PR/release copy lint (plus loopback POST /api/copy-lint)
 python -B -m larp_qa.cli seal-check <seal-dir> --mimalloc-policy allow --json
 python -B -m larp_qa.cli scrub-check . --json
 python -B -m larp_qa.cli copy-lint <notes.md> --profile pr_and_dev --json

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "larp-qa-command-center"
-version = "0.3.9"
+version = "0.4.0"
 description = "Title-agnostic QA CLI, PresentMon before/after bench, visual regression gate, and localhost dashboard for larpcity/larp."
 readme = "README.md"
 license = { text = "GPL-3.0-or-later" }

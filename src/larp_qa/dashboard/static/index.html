@@ -153,15 +153,67 @@
           <div id="vis-thumbs" class="thumbs"></div>
         </div>
         <div class="card">
-          <div class="card-head"><h2>4x Nearest-Neighbor Visual Diff &amp; SSIM / PSNR</h2></div>
+          <div class="card-head">
+            <h2>PR-Style A/B Visual Diff &amp; 4x NN Crop (SSIM / PSNR)</h2>
+            <div class="inline-actions">
+              <button id="vdiff-view-slider" class="btn btn-primary" type="button">Split Slider</button>
+              <button id="vdiff-view-side" class="btn btn-ghost" type="button">Side-by-Side</button>
+              <button id="vdiff-view-diff" class="btn btn-ghost" type="button">Difference</button>
+              <button id="vdiff-view-crop" class="btn btn-ghost" type="button">4x NN Crop</button>
+              <label class="badge"><input type="checkbox" id="vdiff-shimmer-toggle" /> Shimmer Heatmap</label>
+            </div>
+          </div>
           <div class="bar">
             <label>Base Run: <select id="vdiff-base"></select></label>
             <label>Head Run: <select id="vdiff-head"></select></label>
             <select id="vdiff-stretch"><option value="1">1x</option><option value="5">5x</option><option value="10">10x</option></select>
-            <button id="vdiff-btn" class="btn btn-primary" type="button">Compute 4x NN Diff</button>
+            <button id="vdiff-btn" class="btn btn-primary" type="button">Compare Visuals</button>
           </div>
           <div id="vdiff-badges" class="bar"></div>
-          <div class="diff-img-wrap"><img id="vdiff-img" class="pixelated" alt="4x nearest-neighbor visual diff crop" /></div>
+          <div id="vdiff-slider-wrap">
+            <div class="bar">
+              <span class="badge badge-sky">A: Base</span>
+              <input id="vdiff-slider-range" type="range" min="0" max="100" value="50" aria-label="A/B slider position" />
+              <span id="vdiff-slider-pct" class="mono">50%</span>
+              <button class="btn btn-ghost vdiff-snap" data-pos="0" type="button">0% (B)</button>
+              <button class="btn btn-ghost vdiff-snap" data-pos="50" type="button">50%</button>
+              <button class="btn btn-ghost vdiff-snap" data-pos="100" type="button">100% (A)</button>
+              <span class="badge badge-ok">B: Head</span>
+            </div>
+            <div id="vdiff-ab-stage" class="ab-stage">
+              <img id="vdiff-ab-b" class="ab-img pixelated" alt="Head B frame" />
+              <div id="vdiff-ab-clip" class="ab-clip-a">
+                <img id="vdiff-ab-a" class="ab-img pixelated" alt="Base A frame" />
+              </div>
+              <img id="vdiff-shimmer-img" class="ab-shimmer-overlay pixelated" alt="Temporal Shimmer Heatmap overlay" hidden />
+              <div id="vdiff-ab-divider" class="ab-divider"><span class="ab-handle">&#8596;</span></div>
+            </div>
+          </div>
+          <div id="vdiff-side-wrap" class="split" hidden>
+            <img id="vdiff-side-a" class="pixelated" alt="Base A side-by-side" />
+            <img id="vdiff-side-b" class="pixelated" alt="Head B side-by-side" />
+          </div>
+          <div id="vdiff-crop-wrap" class="diff-img-wrap" hidden><img id="vdiff-img" class="pixelated" alt="4x nearest-neighbor visual diff crop" /></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Visual Annotation &amp; Bug Inbox (Sidecar Live + Silent A-B-A)</h2>
+            <div class="inline-actions">
+              <select id="vinbox-mode" aria-label="Filter visual inbox mode">
+                <option value="all">All modes</option>
+                <option value="live">Live Play</option>
+                <option value="aba">Silent A-B-A</option>
+              </select>
+              <select id="vinbox-status" aria-label="Filter visual inbox status">
+                <option value="all">All statuses</option>
+                <option value="open">Open</option>
+                <option value="triaged">Triaged</option>
+                <option value="resolved">Resolved</option>
+              </select>
+              <label class="btn btn-ghost">Upload PNG <input id="vinbox-upload" type="file" accept="image/png,image/jpeg,image/webp" hidden /></label>
+            </div>
+          </div>
+          <div id="vinbox-list" class="thumbs"></div>
         </div>
         <details class="raw-details"><summary>Raw Visual Gate JSON</summary><pre id="visual-out">Select a run and click Score Visual Gate.</pre></details>
       </section>
@@ -258,6 +310,25 @@
     <div class="palette-box">
       <input id="cmd-input" type="search" placeholder="Jump to tab or run action (builds, bench, visual, copilot, passes, pr-watch)..." />
       <div id="cmd-results" class="palette-list"></div>
+    </div>
+  </dialog>
+
+  <dialog id="larp-ann-dlg">
+    <div class="palette-box">
+      <div class="card-head"><h2 id="larp-ann-title">Annotate Visual Capture</h2><button id="larp-ann-close" class="btn btn-ghost" type="button">Close</button></div>
+      <div class="bar">
+        <button class="btn btn-primary larp-ann-tool" data-tool="rect" type="button">Box</button>
+        <button class="btn btn-ghost larp-ann-tool" data-tool="arrow" type="button">Arrow</button>
+        <button class="btn btn-ghost larp-ann-tool" data-tool="freehand" type="button">Freehand</button>
+        <select id="larp-ann-color" aria-label="Annotation color"><option value="#f43f5e">Rose</option><option value="#38bdf8">Sky</option><option value="#10b981">Emerald</option><option value="#f59e0b">Amber</option></select>
+        <button id="larp-ann-undo" class="btn btn-ghost" type="button">Undo</button>
+      </div>
+      <canvas id="larp-ann-canvas"></canvas>
+      <div class="bar" style="margin-top:8px">
+        <input id="larp-ann-tags" placeholder="tags (comma-separated)" />
+        <input id="larp-ann-note" placeholder="Annotation note..." />
+        <button id="larp-ann-save" class="btn btn-primary" type="button">Save Annotation</button>
+      </div>
     </div>
   </dialog>
 

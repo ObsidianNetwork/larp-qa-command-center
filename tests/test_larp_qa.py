@@ -1090,7 +1090,7 @@ class TestLarpQaStandalone(unittest.TestCase):
 
             # MCP stdio JSON-RPC checks (12 tools in 8..12)
             init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.9")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.4.0")
             list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
             self.assertGreaterEqual(len(tool_names), 8)
@@ -1953,6 +1953,106 @@ class TestLarpQaStandalone(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(bad_url, timeout=5)
                 self.assertEqual(ctx.exception.code, 400)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_v040_pr_watch_prelude_stripping_and_copy_lint_http_endpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prelude = (
+                "event-listen: connecting to local socket\n"
+                "event-listen: warning line 2\n"
+                "event-listen: warning line 3\n"
+                "event-listen: warning line 4\n"
+                "event-listen: warning line 5\n"
+                "event-listen: ready\n"
+            )
+
+            def fake_gh_with_prelude(args: list[str]) -> str:
+                if args[:2] == ["api", "user"]:
+                    return prelude + "reviewer_self\n"
+                if args[:2] == ["search", "prs"]:
+                    return prelude + json.dumps([
+                        {"number": 42, "title": "Fix depth sync", "state": "OPEN", "updatedAt": "2026-12-09T01:00:00Z", "url": "https://example.invalid/42"},
+                    ])
+                if args[:2] == ["search", "issues"]:
+                    return prelude + "[]"
+                if args[:2] == ["pr", "view"]:
+                    return prelude + json.dumps({
+                        "number": 42,
+                        "title": "Fix depth sync",
+                        "state": "OPEN",
+                        "reviewDecision": "CHANGES_REQUESTED",
+                        "mergeable": "MERGEABLE",
+                        "updatedAt": "2026-12-09T01:00:00Z",
+                        "url": "https://example.invalid/42",
+                        "comments": [],
+                        "reviews": [
+                            {"author": {"login": "maintainer"}, "state": "CHANGES_REQUESTED", "submittedAt": "2026-12-09T01:00:00Z", "body": "Please add a regression test"},
+                        ],
+                    })
+                return prelude + "[]"
+
+            pw = pr_watch.check_pr_watch(
+                repo="example/repo",
+                state_path=root / "pw_state.json",
+                run_gh_fn=fake_gh_with_prelude,
+            )
+            self.assertTrue(pw["ok"])
+            self.assertEqual(pw["self_login"], "reviewer_self")
+            self.assertEqual(pw["attention_count"], 1)
+            self.assertEqual(pw["items"][0]["number"], 42)
+            self.assertIn("CHANGES_REQUESTED", pw["items"][0]["reasons"])
+
+            builds_root = root / "builds"
+            builds_root.mkdir()
+            srv = dash_server.make_server(builds_root, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                def post_lint(payload: dict, origin: str | None = None) -> tuple[int, dict]:
+                    headers = {"Content-Type": "application/json"}
+                    if origin is not None:
+                        headers["Origin"] = origin
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/copy-lint",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        return err.code, json.loads(err.read().decode("utf-8"))
+
+                st_ok, res_ok = post_lint({"text": "Fixed the depth pass barrier order and verified p99."})
+                self.assertEqual(st_ok, 200)
+                self.assertTrue(res_ok["ok"])
+                self.assertEqual(res_ok["issue_count"], 0)
+
+                st_bad, res_bad = post_lint({
+                    "text": "We leverage the new render color optimization cleanly.",
+                    "profile": "au_dev",
+                    "rules": {
+                        "schema_version": 1,
+                        "profiles": {"au_dev": {"max_chars": 500, "jargon_firewall": False, "require_au_english": True}},
+                        "us_to_au_spellings": {"color": "colour", "optimization": "optimisation"},
+                    },
+                })
+                self.assertEqual(st_bad, 200)
+                self.assertFalse(res_bad["ok"])
+                self.assertEqual(res_bad["rules_source"], "inline")
+                self.assertIn("ai_buzzword", res_bad["counts_by_category"])
+                self.assertIn("au_spelling", res_bad["counts_by_category"])
+
+                st_ext, _ = post_lint({"text": "hello", "rules_path": "rules.txt"})
+                self.assertEqual(st_ext, 400)
+
+                st_origin, _ = post_lint({"text": "hello"}, origin="https://evil.example.com")
+                self.assertEqual(st_origin, 403)
             finally:
                 srv.shutdown()
                 srv.server_close()

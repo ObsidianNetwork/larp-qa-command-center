@@ -30,6 +30,8 @@ from larp_qa import (
     triage,
     visual_diff,
     visual_gate,
+    visual_sidecar,
+    voice_lint,
     workers,
 )
 
@@ -217,6 +219,7 @@ def make_server(
     froot = Path(fixtures_dir).resolve() if fixtures_dir else (root / "fixtures")
     croot = Path(copilot_dir).resolve() if copilot_dir else (root / "copilot")
     state_lock = threading.Lock()
+    vis_inbox = visual_sidecar.VisualInboxStore(croot / "visual_inbox")
     copilot_state: dict[str, Any] = {"busy": False, "last_scene": None, "last_result": None, "batch_progress": None}
 
     def _resolve_run(build: str, run: str) -> Path | None:
@@ -295,9 +298,9 @@ def make_server(
                 return
             self._send_bytes(fp.read_bytes(), ctype)
 
-        def _read_json_body(self) -> dict[str, Any] | None:
+        def _read_json_body(self, max_bytes: int = 65_536) -> dict[str, Any] | None:
             length = int(self.headers.get("Content-Length") or "0")
-            if length <= 0 or length > 65_536:
+            if length <= 0 or length > max_bytes:
                 return None
             try:
                 return json.loads(self.rfile.read(length).decode("utf-8"))
@@ -379,6 +382,66 @@ def make_server(
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/visual-diff/raw-image":
+                try:
+                    side = (qs.get("side") or ["head"])[0].strip().lower()
+                    stretch = float((qs.get("stretch") or ["1"])[0])
+                    bp, hp = _resolve_diff_images(qs)
+                    chosen = bp if side == "base" else hp
+                    preview = pass_viewer.decode_buffer_to_png(chosen, cache_dir=croot / ".qa_diff_cache", mode="raw", stretch=stretch)
+                    self._send_bytes(preview.read_bytes(), "image/png")
+                except PermissionError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/visual-diff/shimmer":
+                target = _resolve_run((qs.get("build") or [""])[0], (qs.get("run") or [""])[0])
+                if target is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid build/run"})
+                    return
+                burst = visual_gate.find_shimmer_burst(target)
+                if len(burst) < 2:
+                    self._send_json(HTTPStatus.OK, {"ok": False, "present": False, "error": "no shimmer burst frames in run"})
+                    return
+                try:
+                    hm_path = (target / "shimmer_heatmap.png").resolve()
+                    if not hm_path.is_relative_to(target):
+                        raise PermissionError("heatmap path escapes run directory")
+                    res = visual_gate.score_shimmer_burst(burst, out_heatmap_png=hm_path)
+                    res["heatmap_url"] = f"/api/visual-diff/shimmer-image?build={(qs.get('build') or [''])[0]}&run={(qs.get('run') or [''])[0]}"
+                    self._send_json(HTTPStatus.OK, {"ok": True, "present": True, "shimmer": res})
+                except PermissionError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/visual-diff/shimmer-image":
+                target = _resolve_run((qs.get("build") or [""])[0], (qs.get("run") or [""])[0])
+                if target is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid build/run"})
+                    return
+                hm_path = (target / "shimmer_heatmap.png").resolve()
+                if not hm_path.is_relative_to(target):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "heatmap path escapes run directory"})
+                    return
+                if not hm_path.is_file():
+                    burst = visual_gate.find_shimmer_burst(target)
+                    if len(burst) < 2:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "shimmer heatmap not found"})
+                        return
+                    visual_gate.score_shimmer_burst(burst, out_heatmap_png=hm_path)
+                self._send_bytes(hm_path.read_bytes(), "image/png")
+            elif p == "/api/visual-inbox":
+                mode = (qs.get("mode") or ["all"])[0]
+                status = (qs.get("status") or ["all"])[0]
+                items = vis_inbox.list_items(status=status, mode=mode, limit=200)
+                self._send_json(HTTPStatus.OK, {"ok": True, "items": items})
+            elif p == "/api/visual-inbox/image":
+                fname = (qs.get("file") or [""])[0]
+                try:
+                    raw_bytes, ctype = vis_inbox.read_media(fname)
+                    self._send_bytes(raw_bytes, ctype)
+                except visual_sidecar.VisualSidecarError as exc:
+                    self._send_json(exc.status_code, {"ok": False, "error": exc.message})
             elif p == "/api/visual-diff/image":
                 try:
                     zoom = int((qs.get("zoom") or ["4"])[0])
@@ -398,6 +461,66 @@ def make_server(
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/visual-diff/raw-image":
+                try:
+                    side = (qs.get("side") or ["head"])[0].strip().lower()
+                    stretch = float((qs.get("stretch") or ["1"])[0])
+                    bp, hp = _resolve_diff_images(qs)
+                    chosen = bp if side == "base" else hp
+                    preview = pass_viewer.decode_buffer_to_png(chosen, cache_dir=croot / ".qa_diff_cache", mode="raw", stretch=stretch)
+                    self._send_bytes(preview.read_bytes(), "image/png")
+                except PermissionError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/visual-diff/shimmer":
+                target = _resolve_run((qs.get("build") or [""])[0], (qs.get("run") or [""])[0])
+                if target is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid build/run"})
+                    return
+                burst = visual_gate.find_shimmer_burst(target)
+                if len(burst) < 2:
+                    self._send_json(HTTPStatus.OK, {"ok": False, "present": False, "error": "no shimmer burst frames in run"})
+                    return
+                try:
+                    hm_path = (target / "shimmer_heatmap.png").resolve()
+                    if not hm_path.is_relative_to(target):
+                        raise PermissionError("heatmap path escapes run directory")
+                    res = visual_gate.score_shimmer_burst(burst, out_heatmap_png=hm_path)
+                    res["heatmap_url"] = f"/api/visual-diff/shimmer-image?build={(qs.get('build') or [''])[0]}&run={(qs.get('run') or [''])[0]}"
+                    self._send_json(HTTPStatus.OK, {"ok": True, "present": True, "shimmer": res})
+                except PermissionError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/visual-diff/shimmer-image":
+                target = _resolve_run((qs.get("build") or [""])[0], (qs.get("run") or [""])[0])
+                if target is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid build/run"})
+                    return
+                hm_path = (target / "shimmer_heatmap.png").resolve()
+                if not hm_path.is_relative_to(target):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "heatmap path escapes run directory"})
+                    return
+                if not hm_path.is_file():
+                    burst = visual_gate.find_shimmer_burst(target)
+                    if len(burst) < 2:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "shimmer heatmap not found"})
+                        return
+                    visual_gate.score_shimmer_burst(burst, out_heatmap_png=hm_path)
+                self._send_bytes(hm_path.read_bytes(), "image/png")
+            elif p == "/api/visual-inbox":
+                mode = (qs.get("mode") or ["all"])[0]
+                status = (qs.get("status") or ["all"])[0]
+                items = vis_inbox.list_items(status=status, mode=mode, limit=200)
+                self._send_json(HTTPStatus.OK, {"ok": True, "items": items})
+            elif p == "/api/visual-inbox/image":
+                fname = (qs.get("file") or [""])[0]
+                try:
+                    raw_bytes, ctype = vis_inbox.read_media(fname)
+                    self._send_bytes(raw_bytes, ctype)
+                except visual_sidecar.VisualSidecarError as exc:
+                    self._send_json(exc.status_code, {"ok": False, "error": exc.message})
             elif p == "/api/copilot/status":
                 with state_lock:
                     st_copy = dict(copilot_state)
@@ -456,7 +579,8 @@ def make_server(
                 self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "loopback same-origin POST required"})
                 return
             p = urlparse(self.path).path
-            body = self._read_json_body()
+            max_body = 14 * 1024 * 1024 if p.startswith("/api/visual-inbox") else 65_536
+            body = self._read_json_body(max_bytes=max_body)
             if body is None:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid JSON body"})
                 return
@@ -465,6 +589,30 @@ def make_server(
                 try:
                     self._send_json(HTTPStatus.OK, pr_watch.check_pr_watch(repo=repo))
                 except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/copy-lint":
+                text_val = body.get("text")
+                if not isinstance(text_val, str):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "text field (string) is required"})
+                    return
+                profile = str(body.get("profile") or "pr_and_dev").strip() or "pr_and_dev"
+                rules_dict = body.get("rules")
+                if rules_dict is not None and not isinstance(rules_dict, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "rules must be an object"})
+                    return
+                rules_path = body.get("rules_path")
+                if rules_path is not None and (not isinstance(rules_path, str) or not rules_path.lower().endswith(".json")):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "rules_path must end with .json"})
+                    return
+                try:
+                    res = voice_lint.lint_text(
+                        text_val,
+                        profile=profile,
+                        rules_path=rules_path,
+                        rules_dict=rules_dict,
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             elif p == "/api/pr-package":
                 base_dir = _resolve_run(str(body.get("base_build") or ""), str(body.get("base_run") or ""))
@@ -683,6 +831,40 @@ def make_server(
                     self._send_json(HTTPStatus.OK, res)
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/visual-inbox":
+                try:
+                    item = vis_inbox.create_item(
+                        data_url=body.get("dataUrl") or body.get("data_url"),
+                        annotated_data_url=body.get("annotatedDataUrl") or body.get("annotated_data_url"),
+                        shimmer_heatmap_data_url=body.get("shimmerHeatmapDataUrl") or body.get("shimmer_heatmap_data_url"),
+                        artifact_d_shimmer=body.get("artifact_d_shimmer") if isinstance(body.get("artifact_d_shimmer"), dict) else None,
+                        mode=str(body.get("mode") or "live"),
+                        title=str(body.get("title") or ""),
+                        note=str(body.get("note") or ""),
+                        tags=body.get("tags"),
+                        markup_data=body.get("markup_data") if "markup_data" in body else body.get("markupData"),
+                        provenance=body.get("provenance") if isinstance(body.get("provenance"), dict) else {},
+                        capture_backend=str(body.get("capture_backend") or "web"),
+                        capture_ms=body.get("capture_ms"),
+                        hotkey=str(body.get("hotkey") or ""),
+                        silent=body.get("silent"),
+                    )
+                    self._send_json(HTTPStatus.CREATED, {"ok": True, "item": item})
+                except visual_sidecar.VisualSidecarError as exc:
+                    self._send_json(exc.status_code, {"ok": False, "error": exc.message})
+            elif p == "/api/visual-inbox/annotate":
+                try:
+                    item = vis_inbox.update_item(
+                        str(body.get("id") or ""),
+                        status=body.get("status"),
+                        note=body.get("note"),
+                        tags=body.get("tags"),
+                        markup_data=body.get("markup_data") if "markup_data" in body else body.get("markupData"),
+                        annotated_data_url=body.get("annotatedDataUrl") or body.get("annotated_data_url"),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "item": item})
+                except visual_sidecar.VisualSidecarError as exc:
+                    self._send_json(exc.status_code, {"ok": False, "error": exc.message})
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
 

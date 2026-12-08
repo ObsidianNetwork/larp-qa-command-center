@@ -17,6 +17,7 @@ from typing import Any
 
 FRAME_PNG_RE = re.compile(r"^frame-(\d+)\.png$", re.IGNORECASE)
 PIC_NUM_RE = re.compile(r"picture-(\d+)\.png$", re.IGNORECASE)
+SHIMMER_PNG_RE = re.compile(r"^shimmer-(\d+)\.png$", re.IGNORECASE)
 
 
 def _screenshot_sort_key(path: Path) -> tuple[int, int, str]:
@@ -27,7 +28,55 @@ def _screenshot_sort_key(path: Path) -> tuple[int, int, str]:
     m = PIC_NUM_RE.search(name)
     if m:
         return (1, int(m.group(1)), name.lower())
+    m = SHIMMER_PNG_RE.match(name)
+    if m:
+        return (1, int(m.group(1)), name.lower())
     return (2, 0, name.lower())
+
+
+def find_shimmer_burst(run_dir: str | Path) -> list[Path]:
+    """Discover consecutive static-pose shimmer burst PNGs (`shimmer/*.png` or `shimmer-*.png`)."""
+    rdir = Path(run_dir)
+    if not rdir.is_dir():
+        return []
+    sh_dir = rdir / "shimmer"
+    if sh_dir.is_dir():
+        pngs = sorted((p for p in sh_dir.glob("*.png") if p.is_file()), key=_screenshot_sort_key)
+        if pngs:
+            return pngs
+    for sub in (rdir, rdir / "captures"):
+        if sub.is_dir():
+            pngs = sorted((p for p in sub.glob("shimmer-*.png") if p.is_file()), key=_screenshot_sort_key)
+            if pngs:
+                return pngs
+    return []
+
+
+def _build_valid_mask(h: int, w: int, mask_rects: list[tuple[float, float, float, float]] | None = None) -> Any:
+    """Mask HUD corners (12% margins), left-mid toast box, and optional normalized/pixel UI/TV rects."""
+    import numpy as np  # noqa: PLC0415
+
+    valid = np.ones((h, w), dtype=bool)
+    cy, cx = max(1, int(round(h * 0.12))), max(1, int(round(w * 0.12)))
+    valid[:cy, :cx] = False
+    valid[:cy, w - cx:] = False
+    valid[h - cy:, :cx] = False
+    valid[h - cy:, w - cx:] = False
+    valid[int(round(h * 0.25)):int(round(h * 0.40)), int(round(w * 0.02)):int(round(w * 0.26))] = False
+    for rect in mask_rects or []:
+        if len(rect) != 4:
+            continue
+        x0, y0, x1, y1 = [float(v) for v in rect]
+        if 0.0 <= x0 <= 1.0 and 0.0 <= y0 <= 1.0 and 0.0 <= x1 <= 1.0 and 0.0 <= y1 <= 1.0:
+            ix0, iy0 = int(round(x0 * w)), int(round(y0 * h))
+            ix1, iy1 = int(round(x1 * w)), int(round(y1 * h))
+        else:
+            ix0, iy0, ix1, iy1 = int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1))
+        ix0, ix1 = max(0, min(w, min(ix0, ix1))), max(0, min(w, max(ix0, ix1)))
+        iy0, iy1 = max(0, min(h, min(iy0, iy1))), max(0, min(h, max(iy0, iy1)))
+        if ix1 > ix0 and iy1 > iy0:
+            valid[iy0:iy1, ix0:ix1] = False
+    return valid
 
 
 def find_run_screenshots(run_dir: str | Path) -> list[Path]:
@@ -65,13 +114,7 @@ def score_frame(path: str | Path) -> dict[str, Any]:
     luma = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
 
     # Mask HUD corners (12% margins) + left-mid toast box (x=2..26%, y=25..40%)
-    valid = np.ones((h, w), dtype=bool)
-    cy, cx = max(1, int(round(h * 0.12))), max(1, int(round(w * 0.12)))
-    valid[:cy, :cx] = False
-    valid[:cy, w - cx:] = False
-    valid[h - cy:, :cx] = False
-    valid[h - cy:, w - cx:] = False
-    valid[int(round(h * 0.25)):int(round(h * 0.40)), int(round(w * 0.02)):int(round(w * 0.26))] = False
+    valid = _build_valid_mask(h, w)
 
     valid_mp = (int(valid.sum()) or 1) / 1_000_000.0
 
@@ -223,7 +266,7 @@ def score_run_artifacts(
     else:
         sample = pool
     scored = [score_frame(p) for p in sample]
-    return {
+    out: dict[str, Any] = {
         "present": True,
         "scored_count": len(scored),
         "skipped_dark_frames": skipped,
@@ -231,4 +274,116 @@ def score_run_artifacts(
         "max_banding_step_ge2_per_1k": max(s["artifact_b_banding"]["step_ge2_per_1k"] for s in scored),
         "max_strict_black_tiles": max(s["artifact_a_shadow_blocks"]["strict_black_tiles"] for s in scored),
         "images": scored,
+    }
+    burst = find_shimmer_burst(run_dir)
+    if len(burst) >= 2:
+        heatmap_out = Path(run_dir) / "shimmer_heatmap.png"
+        out["artifact_d_shimmer"] = score_shimmer_burst(burst, out_heatmap_png=heatmap_out)
+    return out
+
+
+def _render_red_hot_shimmer_rgba(mag_01: Any) -> Any:
+    """Map normalized `[0, 1]` shimmer magnitude to a red-hot RGBA heatmap (transparent when calm)."""
+    import numpy as np  # noqa: PLC0415
+
+    m = np.clip(mag_01.astype(np.float32), 0.0, 1.0)
+    r = np.clip(m * 2.5, 0.0, 1.0)
+    g = np.clip((m - 0.35) * 2.4, 0.0, 1.0)
+    b = np.clip((m - 0.72) * 3.5, 0.0, 1.0)
+    a = np.where(m <= 0.04, 0.0, np.clip(0.25 + m * 0.75, 0.0, 1.0))
+    return (np.stack([r, g, b, a], axis=2) * 255.0).astype(np.uint8)
+
+
+def score_shimmer_burst(
+    frame_paths: list[str | Path],
+    *,
+    out_heatmap_png: str | Path | None = None,
+    threshold_delta: float = 6.0,
+    mask_rects: list[tuple[float, float, float, float]] | None = None,
+    gain: float = 6.0,
+) -> dict[str, Any]:
+    """Score Artifact (D) Temporal Shimmer across consecutive static-pose PNGs and render red-hot heatmap PNG."""
+    import numpy as np  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+
+    paths = [Path(p) for p in frame_paths if Path(p).is_file()]
+    if len(paths) < 2:
+        raise ValueError("score_shimmer_burst requires at least 2 consecutive PNG frames")
+
+    lumas: list[Any] = []
+    base_size: tuple[int, int] | None = None
+    for p in paths:
+        with Image.open(p) as im:
+            rgb_im = im.convert("RGB")
+            if base_size is None:
+                base_size = rgb_im.size
+            elif rgb_im.size != base_size:
+                rgb_im = rgb_im.resize(base_size, Image.Resampling.BILINEAR)
+            arr = np.asarray(rgb_im, dtype=np.float32)
+            luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+            lumas.append(luma)
+
+    stack = np.stack(lumas, axis=0)  # (T, H, W)
+    _, h, w = stack.shape
+    valid = _build_valid_mask(h, w, mask_rects=mask_rects)
+
+    consec_diff = np.abs(stack[1:] - stack[:-1])  # (T-1, H, W)
+    mean_temp_diff = np.mean(consec_diff, axis=0)
+    max_temp_diff = np.max(consec_diff, axis=0)
+    temp_std = np.std(stack, axis=0)
+
+    v_diff = mean_temp_diff[valid]
+    v_std = temp_std[valid]
+    mean_abs_diff = float(np.mean(v_diff)) if v_diff.size else 0.0
+    p95_abs_diff = float(np.percentile(v_diff, 95)) if v_diff.size else 0.0
+    mean_std = float(np.mean(v_std)) if v_std.size else 0.0
+    max_std = float(np.max(v_std)) if v_std.size else 0.0
+    pct_gt_thresh = (100.0 * float(np.mean(v_diff >= float(threshold_delta)))) if v_diff.size else 0.0
+    pct_gt_12 = (100.0 * float(np.mean(v_diff >= 12.0))) if v_diff.size else 0.0
+    shimmer_index = round(min(100.0, mean_abs_diff * 4.0 + pct_gt_thresh * 1.5), 2)
+
+    # Locate top shimmering tiles on a coarse 16x9 grid
+    hot_rois: list[dict[str, Any]] = []
+    gx, gy = min(16, w), min(9, h)
+    if gx >= 1 and gy >= 1:
+        ys = np.linspace(0, h, gy + 1, dtype=int)
+        xs = np.linspace(0, w, gx + 1, dtype=int)
+        cands: list[tuple[float, int, int, int, int]] = []
+        for j in range(gy):
+            for i in range(gx):
+                y0, y1, x0, x1 = int(ys[j]), int(ys[j + 1]), int(xs[i]), int(xs[i + 1])
+                patch_v = valid[y0:y1, x0:x1]
+                if not patch_v.any():
+                    continue
+                sc = float(np.mean(mean_temp_diff[y0:y1, x0:x1][patch_v]))
+                if sc >= 1.5:
+                    cands.append((sc, x0, y0, x1 - x0, y1 - y0))
+        cands.sort(key=lambda item: item[0], reverse=True)
+        for sc, x0, y0, rw, rh in cands[:5]:
+            hot_rois.append({"x": x0, "y": y0, "w": rw, "h": rh, "mean_temporal_diff": round(sc, 2)})
+
+    heatmap_path_str: str | None = None
+    if out_heatmap_png is not None:
+        out_p = Path(out_heatmap_png)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        masked_score = np.where(valid, np.maximum(mean_temp_diff, temp_std), 0.0)
+        mag = np.clip((masked_score * float(gain)) / 255.0, 0.0, 1.0)
+        rgba = _render_red_hot_shimmer_rgba(mag)
+        Image.fromarray(rgba, mode="RGBA").save(out_p)
+        heatmap_path_str = str(out_p)
+
+    return {
+        "ok": True,
+        "frame_count": len(paths),
+        "size": [w, h],
+        "shimmer_index": shimmer_index,
+        "mean_abs_temporal_diff": round(mean_abs_diff, 3),
+        "p95_abs_temporal_diff": round(p95_abs_diff, 3),
+        "mean_temporal_stddev": round(mean_std, 3),
+        "max_temporal_stddev": round(max_std, 3),
+        "pct_shimmer_gt_thresh": round(pct_gt_thresh, 3),
+        "pct_shimmer_gt12": round(pct_gt_12, 3),
+        "threshold_delta": float(threshold_delta),
+        "hot_rois": hot_rois,
+        "heatmap_path": heatmap_path_str,
     }

@@ -20,6 +20,7 @@ from larp_qa import (
     triage,
     visual_diff,
     visual_gate,
+    visual_sidecar,
     voice_lint,
 )
 from larp_qa.dashboard import server as dash_server
@@ -173,6 +174,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--profile", default="pr_and_dev", help="Profile name (e.g. pr_and_dev, discord_player)")
     p_cl.add_argument("--rules", type=Path, default=None, help="Optional schema_version=1 voice_rules.json")
     p_cl.add_argument("--json", action="store_true")
+
+    p_vs = sub.add_parser("visual-sidecar", help="Cross-platform zero-D3D12-hook Visual QA sidecar (live overlay or silent A-B-A)")
+    p_vs.add_argument("--mode", choices=("auto", "live", "aba"), default="auto")
+    p_vs.add_argument("--hotkey", default=None)
+    p_vs.add_argument("--waypoint-hotkey", default=None, help="1-click Save Waypoint hotkey (default Ctrl+Shift+F8)")
+    p_vs.add_argument("--copilot-root", type=Path, default=None, help="Root dir holding waypoints/ (default parent of --inbox-dir)")
+    p_vs.add_argument("--shimmer-frames", type=int, default=0, help="If >=2, capture 12-16 frame static shimmer burst on --oneshot")
+    p_vs.add_argument("--save-waypoint", default=None, help="Save one live waypoint immediately and exit")
+    p_vs.add_argument("--pid", type=int, default=None)
+    p_vs.add_argument("--window-title", default=None)
+    p_vs.add_argument("--build-tag", default=None)
+    p_vs.add_argument("--commit-sha", default=None)
+    p_vs.add_argument("--scene", default=None)
+    p_vs.add_argument("--frame", type=int, default=None)
+    p_vs.add_argument("--fps", type=float, default=None)
+    p_vs.add_argument("--vram-mb", type=float, default=None)
+    p_vs.add_argument("--aba-phase", default=None)
+    p_vs.add_argument("--log-path", type=Path, default=None)
+    p_vs.add_argument("--telemetry-path", type=Path, default=None)
+    p_vs.add_argument("--run-dir", type=Path, default=None)
+    p_vs.add_argument("--inbox-dir", type=Path, default=Path("qa-data/copilot/visual_inbox"))
+    p_vs.add_argument("--dashboard-url", default=None)
+    p_vs.add_argument("--webhook-url", default=None)
+    p_vs.add_argument("--tags", default="")
+    p_vs.add_argument("--no-overlay", action="store_true")
+    p_vs.add_argument("--oneshot", action="store_true")
+    p_vs.add_argument("--json", action="store_true")
+
+    p_sb = sub.add_parser("shimmer-burst", help="Capture/score 12-16 consecutive static-pose frames for Artifact (D) temporal shimmer")
+    p_sb.add_argument("target_dir", type=Path, help="Run/shimmer directory (or output directory with --capture)")
+    p_sb.add_argument("--frames", type=int, default=14)
+    p_sb.add_argument("--interval-ms", type=float, default=40.0)
+    p_sb.add_argument("--capture", action="store_true", help="Capture live burst from running window before scoring")
+    p_sb.add_argument("--scene", default="shimmer-burst")
+    p_sb.add_argument("--out-heatmap", type=Path, default=None)
+    p_sb.add_argument("--json", action="store_true")
+
+    p_t1 = sub.add_parser("tier1-bench", help="Tier-1 fast locked micro-A-B-A regression gate (+ shimmer burst)")
+    p_t1.add_argument("--base", required=True)
+    p_t1.add_argument("--head", required=True)
+    p_t1.add_argument("--base2", default=None)
+    p_t1.add_argument("--shimmer-dir", type=Path, default=None)
+    p_t1.add_argument("--from-s", type=float, default=0.0)
+    p_t1.add_argument("--to-s", type=float, default=None)
+    p_t1.add_argument("--auto-3d", action="store_true")
+    p_t1.add_argument("--json", action="store_true")
+
+    p_t2 = sub.add_parser("tier2-suite", help="Tier-2 Multi-Waypoint Visual & Streaming Torture Suite (4-6 waypoints + 20-30s settle)")
+    p_t2.add_argument("--suite-name", required=True)
+    p_t2.add_argument("--waypoints", required=True, help="Comma-separated 4-6 saved waypoint names")
+    p_t2.add_argument("--data-dir", type=Path, required=True)
+    p_t2.add_argument("--copilot-dir", type=Path, required=True)
+    p_t2.add_argument("--settle-s", type=float, default=24.0)
+    p_t2.add_argument("--capture-s", type=float, default=15.0)
+    p_t2.add_argument("--shimmer-frames", type=int, default=14)
+    p_t2.add_argument("--platform", choices=("auto", "windows", "linux"), default="auto")
+    p_t2.add_argument("--json", action="store_true")
 
     sub.add_parser("mcp", help="Run stdlib JSON-RPC 2.0 stdio MCP server (12 tools)")
     return ap
@@ -332,6 +390,80 @@ def main(argv: list[str] | None = None) -> int:
             res = voice_lint.lint_text(sys.stdin.read(), profile=args.profile, rules_path=args.rules)
         _emit(res, as_json=args.json, summary=f"ok={res['ok']} profile={res['profile']} issues={res['issue_count']}")
         return 0 if res["ok"] else 1
+    if args.cmd == "visual-sidecar":
+        runner = visual_sidecar.VisualSidecarRunner(
+            mode=args.mode,
+            hotkey=args.hotkey,
+            waypoint_hotkey=args.waypoint_hotkey,
+            pid=args.pid,
+            window_title=args.window_title,
+            build_tag=args.build_tag,
+            commit_sha=args.commit_sha,
+            scene=args.scene,
+            frame=args.frame,
+            fps=args.fps,
+            vram_mb=args.vram_mb,
+            aba_phase=args.aba_phase,
+            log_path=args.log_path,
+            telemetry_path=args.telemetry_path,
+            run_dir=args.run_dir,
+            inbox_dir=args.inbox_dir,
+            copilot_root=args.copilot_root,
+            dashboard_url=args.dashboard_url,
+            webhook_url=args.webhook_url,
+            default_tags=[t.strip() for t in (args.tags or "").split(",") if t.strip()],
+            no_overlay=args.no_overlay,
+            shimmer_frames=args.shimmer_frames,
+        )
+        if args.save_waypoint:
+            res = runner.save_waypoint_action(args.save_waypoint)
+            _emit(res, as_json=args.json, summary=f"waypoint={args.save_waypoint} ok={res.get('ok')}")
+            return 0 if res.get("ok") else 1
+        if args.oneshot:
+            if args.shimmer_frames >= 2:
+                res = runner.capture_shimmer_burst(frames=args.shimmer_frames)
+            else:
+                res = runner.trigger_capture(synchronous=True)
+            _emit(res, as_json=args.json, summary=f"mode={res.get('mode')} capture_ms={res.get('capture_ms')}")
+            return 0 if res.get("ok") else 1
+        results = runner.run_hotkey_loop()
+        _emit({"ok": True, "captures": len(results), "results": results}, as_json=args.json, summary=f"captures={len(results)}")
+        return 0
+    if args.cmd == "shimmer-burst":
+        if args.capture:
+            res = copilot.capture_shimmer_burst(args.scene, frames=args.frames, interval_ms=args.interval_ms, out_dir=args.target_dir)
+        else:
+            burst = visual_gate.find_shimmer_burst(args.target_dir)
+            hm = args.out_heatmap or (args.target_dir / "shimmer_heatmap.png")
+            res = visual_gate.score_shimmer_burst(burst, out_heatmap_png=hm)
+        _emit(res, as_json=args.json, summary=f"shimmer_index={res.get('shimmer_index', (res.get('artifact_d_shimmer') or {}).get('shimmer_index'))}")
+        return 0 if res.get("ok") else 1
+    if args.cmd == "tier1-bench":
+        res = copilot.run_tier1_aba_gate(
+            args.base,
+            args.head,
+            base2_ref=args.base2,
+            shimmer_dir=args.shimmer_dir,
+            from_s=args.from_s,
+            to_s=args.to_s,
+            auto_3d=args.auto_3d,
+        )
+        _emit(res, as_json=args.json, summary=f"tier=1 verdict={(res.get('verdict') or {}).get('verdict')}")
+        return 0 if res.get("ok") and not (res.get("verdict") or {}).get("hold") else 1
+    if args.cmd == "tier2-suite":
+        wps = [w.strip() for w in args.waypoints.split(",") if w.strip()]
+        res = copilot.run_tier2_waypoint_suite(
+            args.suite_name,
+            wps,
+            args.data_dir,
+            args.copilot_dir,
+            settle_s=args.settle_s,
+            capture_s=args.capture_s,
+            shimmer_frames=args.shimmer_frames,
+            platform_mode=args.platform,
+        )
+        _emit(res, as_json=args.json, summary=f"tier=2 waypoints={res.get('waypoint_count')} settled={res.get('all_stream_settled')}")
+        return 0 if res.get("ok") else 1
     if args.cmd == "mcp":
         return mcp_server.serve_stdio()
     return 2

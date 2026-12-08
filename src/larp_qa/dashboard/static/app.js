@@ -16,6 +16,13 @@ let currentPasses = [];
 let lastVisualResult = null;
 let lastComparePayload = null;
 let lastPrWatch = null;
+let vdiffMode = "slider";
+let vdiffPos = 50;
+let larpAnnItem = null;
+let larpAnnImg = null;
+let larpAnnTool = "rect";
+let larpAnnItems = [];
+let larpAnnDraft = null;
 
 function show(val) {
   if (val === null || val === undefined || val === "") return "--";
@@ -413,6 +420,33 @@ async function runVisualGate() {
   }
 }
 
+function applyVdiffView() {
+  const sliderWrap = document.getElementById("vdiff-slider-wrap");
+  const sideWrap = document.getElementById("vdiff-side-wrap");
+  const cropWrap = document.getElementById("vdiff-crop-wrap");
+  const stage = document.getElementById("vdiff-ab-stage");
+  const clip = document.getElementById("vdiff-ab-clip");
+  const divider = document.getElementById("vdiff-ab-divider");
+  const range = document.getElementById("vdiff-slider-range");
+  const pct = document.getElementById("vdiff-slider-pct");
+  if (range) range.value = String(Math.round(vdiffPos));
+  if (pct) pct.textContent = `${Math.round(vdiffPos)}%`;
+  if (clip) clip.style.clipPath = vdiffMode === "diff" ? "none" : `inset(0 ${100 - vdiffPos}% 0 0)`;
+  if (divider) divider.style.left = `${vdiffPos}%`;
+  if (stage) stage.classList.toggle("diff-blend", vdiffMode === "diff");
+  if (sliderWrap) sliderWrap.hidden = vdiffMode === "side" || vdiffMode === "crop";
+  if (sideWrap) sideWrap.hidden = vdiffMode !== "side";
+  if (cropWrap) cropWrap.hidden = vdiffMode !== "crop";
+  const shImg = document.getElementById("vdiff-shimmer-img");
+  const shOn = Boolean(document.getElementById("vdiff-shimmer-toggle")?.checked);
+  if (shImg) shImg.hidden = !shOn || !shImg.getAttribute("src");
+  const map = { slider: "vdiff-view-slider", side: "vdiff-view-side", diff: "vdiff-view-diff", crop: "vdiff-view-crop" };
+  for (const [m, id] of Object.entries(map)) {
+    const btn = document.getElementById(id);
+    if (btn) btn.className = m === vdiffMode ? "btn btn-primary" : "btn btn-ghost";
+  }
+}
+
 async function runVisualDiff() {
   const b = parseRunVal(document.getElementById("vdiff-base")?.value);
   const h = parseRunVal(document.getElementById("vdiff-head")?.value);
@@ -432,9 +466,127 @@ async function runVisualDiff() {
       host.appendChild(badge(`PSNR ${m.psnr_db} dB`, "sky"));
       host.appendChild(badge(`MAE ${m.mae}`, "plain"));
       host.appendChild(badge(`Changed >2: ${m.pct_changed_gt2}%`, "plain"));
-      document.getElementById("vdiff-img").src = `/api/visual-diff/image?${q}`;
+      const rawA = `/api/visual-diff/raw-image?${new URLSearchParams({ base_build: b.build, base_run: b.run, head_build: h.build, head_run: h.run, stretch, side: "base" })}`;
+      const rawB = `/api/visual-diff/raw-image?${new URLSearchParams({ base_build: b.build, base_run: b.run, head_build: h.build, head_run: h.run, stretch, side: "head" })}`;
+      const setSrc = (id, src) => { const im = document.getElementById(id); if (im) im.src = src; };
+      setSrc("vdiff-ab-a", rawA);
+      setSrc("vdiff-ab-b", rawB);
+      setSrc("vdiff-side-a", rawA);
+      setSrc("vdiff-side-b", rawB);
+      setSrc("vdiff-img", `/api/visual-diff/image?${q}`);
+      const shRes = await fetch(`/api/visual-diff/shimmer?${new URLSearchParams({ build: h.build, run: h.run })}`).then((r) => r.json()).catch(() => ({}));
+      const shImg = document.getElementById("vdiff-shimmer-img");
+      if (shRes.ok && shRes.present && shRes.shimmer) {
+        const s = shRes.shimmer;
+        host.appendChild(badge(`Shimmer D: ${s.shimmer_index}`, s.shimmer_index >= 15 ? "bad" : s.shimmer_index >= 5 ? "warn" : "ok"));
+        if (shImg && s.heatmap_url) shImg.src = s.heatmap_url;
+      } else if (shImg) {
+        shImg.removeAttribute("src");
+      }
+      applyVdiffView();
     }
   }
+}
+
+function drawLarpAnn() {
+  const c = document.getElementById("larp-ann-canvas");
+  if (!c || !larpAnnImg) return;
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, c.width, c.height);
+  ctx.drawImage(larpAnnImg, 0, 0, c.width, c.height);
+  const drawOne = (item) => {
+    ctx.strokeStyle = item.color || "#f43f5e";
+    ctx.fillStyle = item.color || "#f43f5e";
+    ctx.lineWidth = 3;
+    if (item.tool === "rect") {
+      ctx.strokeRect(item.x1 * c.width, item.y1 * c.height, (item.x2 - item.x1) * c.width, (item.y2 - item.y1) * c.height);
+    } else if (item.tool === "arrow") {
+      const x1 = item.x1 * c.width, y1 = item.y1 * c.height, x2 = item.x2 * c.width, y2 = item.y2 * c.height;
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      const ang = Math.atan2(y2 - y1, x2 - x1);
+      ctx.beginPath();
+      ctx.moveTo(x2, y2);
+      ctx.lineTo(x2 - 12 * Math.cos(ang - 0.45), y2 - 12 * Math.sin(ang - 0.45));
+      ctx.lineTo(x2 - 12 * Math.cos(ang + 0.45), y2 - 12 * Math.sin(ang + 0.45));
+      ctx.closePath(); ctx.fill();
+    } else if (item.tool === "freehand" && (item.points || []).length > 1) {
+      ctx.beginPath();
+      item.points.forEach((pt, idx) => {
+        if (idx === 0) ctx.moveTo(pt[0] * c.width, pt[1] * c.height);
+        else ctx.lineTo(pt[0] * c.width, pt[1] * c.height);
+      });
+      ctx.stroke();
+    }
+  };
+  larpAnnItems.forEach(drawOne);
+  if (larpAnnDraft) drawOne(larpAnnDraft);
+}
+
+function openLarpAnnotator(item) {
+  larpAnnItem = item;
+  larpAnnItems = JSON.parse(JSON.stringify(item.markup_data?.items || []));
+  document.getElementById("larp-ann-title").textContent = `Annotate: ${item.title || item.id}`;
+  document.getElementById("larp-ann-tags").value = (item.tags || []).join(", ");
+  document.getElementById("larp-ann-note").value = item.note || "";
+  const img = new Image();
+  img.onload = () => {
+    larpAnnImg = img;
+    const c = document.getElementById("larp-ann-canvas");
+    c.width = img.naturalWidth || 960;
+    c.height = img.naturalHeight || 540;
+    drawLarpAnn();
+    document.getElementById("larp-ann-dlg")?.showModal();
+  };
+  img.src = item.raw_url;
+}
+
+async function refreshVisualInbox() {
+  const mode = document.getElementById("vinbox-mode")?.value || "all";
+  const status = document.getElementById("vinbox-status")?.value || "all";
+  const res = await fetch(`/api/visual-inbox?${new URLSearchParams({ mode, status })}`);
+  const data = await res.json();
+  const host = document.getElementById("vinbox-list");
+  if (!host) return;
+  const items = data.items || [];
+  if (!items.length) {
+    host.replaceChildren(el("div", { className: "muted", textContent: "No captures in Visual Annotation Inbox yet." }));
+    return;
+  }
+  host.replaceChildren(...items.map((it) => {
+    const prov = it.provenance || {};
+    const vg = it.visual_gate || {};
+    const imgUrl = it.annotated_url || it.raw_url;
+    return el("figure", null, [
+      imgUrl ? el("img", { src: imgUrl, alt: it.title || it.id }) : null,
+      el("figcaption", null, [
+        el("div", { textContent: it.title || it.id }),
+        el("div", { className: "bar" }, [
+          badge(it.mode === "aba" ? "A-B-A" : "LIVE", it.mode === "aba" ? "sky" : "warn"),
+          badge(it.status || "open", it.status === "resolved" ? "ok" : "plain"),
+          prov.build_tag ? badge(prov.build_tag, "plain") : null,
+          prov.commit_sha ? badge(String(prov.commit_sha).slice(0, 8), "plain") : null,
+          vg.artifact_c_speckles ? badge(`C=${vg.artifact_c_speckles.per_mp_ge20}/MP`, "plain") : null,
+          it.artifact_d_shimmer ? badge(`Shimmer D=${it.artifact_d_shimmer.shimmer_index}`, it.artifact_d_shimmer.shimmer_index >= 15 ? "bad" : "sky") : null,
+          ...(it.tags || []).map((t) => badge(`#${t}`, "sky")),
+        ]),
+        it.note ? el("div", { className: "muted", textContent: it.note }) : null,
+        el("div", { className: "inline-actions" }, [
+          el("button", { type: "button", className: "btn btn-ghost", textContent: "Annotate", onClick: () => openLarpAnnotator(it) }),
+          el("button", {
+            type: "button", className: "btn btn-ghost", textContent: "Resolve",
+            onClick: async () => {
+              await fetch("/api/visual-inbox/annotate", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: it.id, status: "resolved" }),
+              });
+              await refreshVisualInbox();
+            },
+          }),
+        ]),
+      ]),
+    ]);
+  }));
 }
 
 function updatePassImages() {
@@ -529,6 +681,84 @@ document.getElementById("pr-refresh-btn")?.addEventListener("click", async () =>
 document.getElementById("vis-run-btn")?.addEventListener("click", runVisualGate);
 document.getElementById("visual-stretch10x")?.addEventListener("change", renderVisualThumbs);
 document.getElementById("vdiff-btn")?.addEventListener("click", runVisualDiff);
+document.getElementById("vdiff-view-slider")?.addEventListener("click", () => { vdiffMode = "slider"; applyVdiffView(); });
+document.getElementById("vdiff-view-side")?.addEventListener("click", () => { vdiffMode = "side"; applyVdiffView(); });
+document.getElementById("vdiff-view-diff")?.addEventListener("click", () => { vdiffMode = "diff"; applyVdiffView(); });
+document.getElementById("vdiff-view-crop")?.addEventListener("click", () => { vdiffMode = "crop"; applyVdiffView(); });
+document.getElementById("vdiff-shimmer-toggle")?.addEventListener("change", applyVdiffView);
+document.getElementById("vdiff-slider-range")?.addEventListener("input", (e) => { vdiffPos = Number(e.target.value); applyVdiffView(); });
+document.querySelectorAll(".vdiff-snap").forEach((b) => b.addEventListener("click", () => { vdiffPos = Number(b.dataset.pos || 50); applyVdiffView(); }));
+let vdiffDrag = false;
+const moveVdiffPointer = (ev) => {
+  const st = document.getElementById("vdiff-ab-stage");
+  if (!st) return;
+  const r = st.getBoundingClientRect();
+  vdiffPos = Math.max(0, Math.min(100, ((ev.clientX - r.left) / Math.max(1, r.width)) * 100));
+  applyVdiffView();
+};
+document.getElementById("vdiff-ab-stage")?.addEventListener("pointerdown", (ev) => { vdiffDrag = true; moveVdiffPointer(ev); });
+window.addEventListener("pointermove", (ev) => { if (vdiffDrag) moveVdiffPointer(ev); });
+window.addEventListener("pointerup", () => { vdiffDrag = false; });
+
+document.getElementById("vinbox-mode")?.addEventListener("change", refreshVisualInbox);
+document.getElementById("vinbox-status")?.addEventListener("change", refreshVisualInbox);
+document.getElementById("vinbox-upload")?.addEventListener("change", (ev) => {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    await fetch("/api/visual-inbox", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dataUrl: reader.result, mode: "live", title: file.name, capture_backend: "web_upload" }),
+    });
+    await refreshVisualInbox();
+  };
+  reader.readAsDataURL(file);
+});
+
+document.querySelectorAll(".larp-ann-tool").forEach((b) => b.addEventListener("click", () => {
+  larpAnnTool = b.dataset.tool;
+  document.querySelectorAll(".larp-ann-tool").forEach((x) => { x.className = x === b ? "btn btn-primary larp-ann-tool" : "btn btn-ghost larp-ann-tool"; });
+}));
+document.getElementById("larp-ann-undo")?.addEventListener("click", () => { larpAnnItems.pop(); drawLarpAnn(); });
+document.getElementById("larp-ann-close")?.addEventListener("click", () => document.getElementById("larp-ann-dlg")?.close());
+const larpCanvas = document.getElementById("larp-ann-canvas");
+const larpNorm = (ev) => {
+  const r = larpCanvas.getBoundingClientRect();
+  return [Math.max(0, Math.min(1, (ev.clientX - r.left) / Math.max(1, r.width))), Math.max(0, Math.min(1, (ev.clientY - r.top) / Math.max(1, r.height)))];
+};
+larpCanvas?.addEventListener("pointerdown", (ev) => {
+  const [x, y] = larpNorm(ev);
+  const color = document.getElementById("larp-ann-color")?.value || "#f43f5e";
+  larpAnnDraft = larpAnnTool === "freehand" ? { tool: "freehand", color, points: [[x, y]] } : { tool: larpAnnTool, color, x1: x, y1: y, x2: x, y2: y };
+  drawLarpAnn();
+});
+larpCanvas?.addEventListener("pointermove", (ev) => {
+  if (!larpAnnDraft) return;
+  const [x, y] = larpNorm(ev);
+  if (larpAnnDraft.tool === "freehand") larpAnnDraft.points.push([x, y]);
+  else { larpAnnDraft.x2 = x; larpAnnDraft.y2 = y; }
+  drawLarpAnn();
+});
+window.addEventListener("pointerup", () => { if (larpAnnDraft) { larpAnnItems.push(larpAnnDraft); larpAnnDraft = null; drawLarpAnn(); } });
+document.getElementById("larp-ann-save")?.addEventListener("click", async () => {
+  if (!larpAnnItem || !larpCanvas) return;
+  await fetch("/api/visual-inbox/annotate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      id: larpAnnItem.id,
+      tags: document.getElementById("larp-ann-tags")?.value || "",
+      note: document.getElementById("larp-ann-note")?.value || "",
+      markup_data: { version: 1, items: larpAnnItems },
+      annotatedDataUrl: larpCanvas.toDataURL("image/png"),
+      status: "triaged",
+    }),
+  });
+  document.getElementById("larp-ann-dlg")?.close();
+  await refreshVisualInbox();
+});
 document.getElementById("pass-run")?.addEventListener("change", loadPassesForRun);
 document.getElementById("pass-file")?.addEventListener("change", () => {
   const sel = document.getElementById("pass-file")?.value;
@@ -782,6 +1012,7 @@ async function refreshAll() {
   populateRunSelect(document.getElementById("pass-run"), allRuns);
 
   await refreshCopilot();
+  await refreshVisualInbox();
   if (pmRuns.length >= 2) await runCompare();
   else renderAttention(allBuilds, null, prJson, null);
   if (allRuns.length >= 1) {

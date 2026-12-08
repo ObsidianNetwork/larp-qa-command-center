@@ -483,8 +483,10 @@ def waypoint_save(
     pitch_deg: float = 0.0,
     fov_deg: float | None = None,
     time_of_day: str | None = None,
+    weather: str | None = None,
     fixture: str | None = None,
     notes: str | None = None,
+    thumbnail: str | None = None,
 ) -> dict[str, Any]:
     """Save a validated camera/player waypoint JSON under `<copilot_root>/waypoints/<name>.json`."""
     clean = name.strip()
@@ -507,8 +509,10 @@ def waypoint_save(
         "pitch_deg": round(float(pitch_deg), 3),
         "fov_deg": round(float(fov_deg), 2) if fov_deg is not None else None,
         "time_of_day": str(time_of_day).strip()[:32] if time_of_day is not None else None,
+        "weather": str(weather).strip()[:32] if weather is not None else None,
         "fixture": str(fixture).strip()[:64] if fixture is not None else None,
         "notes": str(notes).strip()[:200] if notes is not None else None,
+        "thumbnail": str(thumbnail).strip()[:128] if thumbnail is not None else None,
     }
     target.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8", newline="\n")
     return {"ok": True, "path": str(target), "waypoint": rec}
@@ -1176,3 +1180,369 @@ def run_interleaved_4scene_pair(
         "candidate": cand,
         "compare": comp,
     }
+
+
+def capture_shimmer_burst(
+    scene: str,
+    *,
+    frames: int = 14,
+    interval_ms: float = 40.0,
+    out_dir: str | Path,
+    pid: int | None = None,
+    threshold_delta: float = 6.0,
+    mask_rects: list[tuple[float, float, float, float]] | None = None,
+    find_proc_fn: Callable[[int | None], dict[str, Any] | None] = find_running_larp,
+    capture_png_fn: Callable[..., dict[str, Any]] = capture_window_png,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Capture 12-16 consecutive static-pose PNGs, score Artifact (D) shimmer, and write red-hot heatmap PNG."""
+    clean_scene = scene.strip()
+    if not clean_scene or not _SCENE_RE.match(clean_scene):
+        raise ValueError(f"invalid scene name: {scene!r}")
+    count = int(frames)
+    if count < 2 or count > 32:
+        raise ValueError(f"frames out of bounds [2..32]: {frames}")
+    dt = max(0.0, float(interval_ms)) / 1000.0
+
+    target = find_proc_fn(pid)
+    if target is None:
+        return {"ok": False, "scene": clean_scene, "error": f"no running larp.exe window found (pid={pid})"}
+
+    out = Path(out_dir)
+    shimmer_dir = out / "shimmer"
+    shimmer_dir.mkdir(parents=True, exist_ok=True)
+    captured_paths: list[Path] = []
+    for idx in range(1, count + 1):
+        png_path = shimmer_dir / f"shimmer-{idx:03d}.png"
+        capture_png_fn(png_path, hwnd=int(target["hwnd"]))
+        if png_path.is_file():
+            captured_paths.append(png_path)
+        if idx < count and dt > 0.0:
+            sleep_fn(dt)
+
+    if len(captured_paths) < 2:
+        return {"ok": False, "scene": clean_scene, "frames_captured": len(captured_paths), "error": "insufficient burst frames"}
+
+    heatmap_path = out / "shimmer_heatmap.png"
+    shimmer_res = visual_gate.score_shimmer_burst(
+        captured_paths,
+        out_heatmap_png=heatmap_path,
+        threshold_delta=threshold_delta,
+        mask_rects=mask_rects,
+    )
+    summary = {
+        "ok": True,
+        "scene": clean_scene,
+        "timestamp_utc": _utc_now(),
+        "frames_requested": count,
+        "frames_captured": len(captured_paths),
+        "shimmer_files": [p.name for p in captured_paths],
+        "heatmap_path": str(heatmap_path),
+        "artifact_d_shimmer": shimmer_res,
+    }
+    (out / "shimmer_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return summary
+
+
+def _seconds_to_hhmm(tod_sec: float | None) -> str | None:
+    if tod_sec is None or not math.isfinite(float(tod_sec)):
+        return None
+    total_min = int(round(float(tod_sec) / 60.0)) % (24 * 60)
+    return f"{total_min // 60:02d}:{total_min % 60:02d}"
+
+
+def save_live_waypoint(
+    name: str,
+    copilot_root: str | Path,
+    *,
+    time_of_day: str | None = None,
+    weather: str | None = None,
+    fixture: str | None = None,
+    notes: str | None = None,
+    pose_override: dict[str, Any] | None = None,
+    read_pose_fn: Callable[[], dict[str, Any]] = read_bench_pose,
+    snap_png_bytes: bytes | None = None,
+) -> dict[str, Any]:
+    """1-click live waypoint capture: reads live pose (`BenchCtrlV2` or override) + optional thumbnail PNG."""
+    pose = pose_override if pose_override is not None else read_pose_fn()
+    cam_pos = pose.get("cam_pos") or pose.get("player_pos") or [0.0, 0.0, 0.0]
+    pos3 = [float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2])] if len(cam_pos) >= 3 else [0.0, 0.0, 0.0]
+    yaw = float(pose.get("yaw_deg") or 0.0)
+    pitch = float(pose.get("pitch_deg") or 0.0)
+    tod = time_of_day if time_of_day is not None else _seconds_to_hhmm(pose.get("time_of_day_sec"))
+
+    thumb_name: str | None = None
+    if snap_png_bytes:
+        clean = name.strip()
+        if not clean or not _SCENE_RE.match(clean):
+            raise ValueError(f"invalid waypoint name: {name!r}")
+        wroot = (Path(copilot_root).resolve() / "waypoints").resolve()
+        wroot.mkdir(parents=True, exist_ok=True)
+        thumb_path = (wroot / f"{clean}.png").resolve()
+        if thumb_path.is_relative_to(wroot) and thumb_path.parent == wroot:
+            thumb_path.write_bytes(snap_png_bytes)
+            thumb_name = thumb_path.name
+
+    res = waypoint_save(
+        name,
+        copilot_root,
+        cam_pos=pos3,
+        yaw_deg=yaw,
+        pitch_deg=pitch,
+        time_of_day=tod,
+        weather=weather or pose.get("weather"),
+        fixture=fixture,
+        notes=notes,
+        thumbnail=thumb_name,
+    )
+    res["pose_attached"] = bool(pose.get("attached"))
+    return res
+
+
+def run_tier1_aba_gate(
+    base_run: str | Path,
+    head_run: str | Path,
+    *,
+    base2_ref: str | Path | None = None,
+    aba_interleave: bool = False,
+    shimmer_dir: str | Path | None = None,
+    capture_shimmer: bool = False,
+    shimmer_frames: int = 14,
+    out_dir: str | Path | None = None,
+    **ab_kwargs: Any,
+) -> dict[str, Any]:
+    """Tier-1 locked micro-A-B-A regression gate (+ 1 static-pose shimmer burst check)."""
+    from larp_qa import bisect  # noqa: PLC0415
+
+    ab_res = bisect.run_ab_compare(
+        base_run,
+        head_run,
+        base2_ref=base2_ref,
+        aba_interleave=aba_interleave,
+        out_dir=out_dir,
+        **ab_kwargs,
+    )
+    shimmer_res: dict[str, Any] | None = None
+    if shimmer_dir is not None:
+        burst = visual_gate.find_shimmer_burst(shimmer_dir)
+        if len(burst) >= 2:
+            shimmer_res = visual_gate.score_shimmer_burst(
+                burst,
+                out_heatmap_png=Path(shimmer_dir) / "shimmer_heatmap.png",
+            )
+    elif capture_shimmer:
+        shimmer_out = Path(out_dir) if out_dir else Path(head_run)
+        shimmer_res = capture_shimmer_burst("tier1-shimmer", frames=shimmer_frames, out_dir=shimmer_out)
+    else:
+        head_burst = visual_gate.find_shimmer_burst(head_run)
+        if len(head_burst) >= 2:
+            shimmer_res = visual_gate.score_shimmer_burst(
+                head_burst,
+                out_heatmap_png=Path(head_run) / "shimmer_heatmap.png",
+            )
+    return {
+        "ok": bool(ab_res.get("ok")),
+        "tier": 1,
+        "mode": "micro_aba",
+        "ab_compare": ab_res,
+        "verdict": ab_res.get("verdict"),
+        "shimmer_gate": shimmer_res,
+    }
+
+
+def run_tier2_waypoint_suite(
+    suite_name: str,
+    waypoints: list[str],
+    data_dir: str | Path,
+    copilot_dir: str | Path,
+    *,
+    settle_s: float = 24.0,
+    capture_s: float = 15.0,
+    shimmer_frames: int = 14,
+    platform_mode: str = "auto",
+    idle_orbit_guard: bool = True,
+    keep_awake: bool = True,
+    runner_hook_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    read_pose_fn: Callable[[], dict[str, Any]] = read_bench_pose,
+    find_proc_fn: Callable[[int | None], dict[str, Any] | None] = find_running_larp,
+    capture_png_fn: Callable[..., dict[str, Any]] = capture_window_png,
+    presentmon_exe_fn: Callable[[], Path | None] = _find_presentmon_exe,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    set_exec_state_fn: Callable[[int], int] | None = None,
+) -> dict[str, Any]:
+    """Tier-2 Multi-Waypoint Visual & Streaming Torture Suite (4-6 saved waypoints + 20-30s stream_settled wait)."""
+    clean_suite = suite_name.strip()
+    if not clean_suite or not _SCENE_RE.match(clean_suite):
+        raise ValueError(f"invalid suite_name: {suite_name!r}")
+    if not waypoints or not (1 <= len(waypoints) <= 8):
+        raise ValueError("waypoints must contain 1 to 8 saved waypoint names (4-6 recommended)")
+    settle_f = float(settle_s)
+    capture_f = float(capture_s)
+    if not (math.isfinite(settle_f) and 1.0 <= settle_f <= 120.0):
+        raise ValueError(f"settle_s out of bounds [1..120]: {settle_s}")
+    if not (math.isfinite(capture_f) and 1.0 <= capture_f <= 120.0):
+        raise ValueError(f"capture_s out of bounds [1..120]: {capture_s}")
+
+    croot = Path(copilot_dir).resolve()
+    out_dir = (croot / clean_suite).resolve()
+    if not out_dir.is_relative_to(croot) or out_dir == croot:
+        raise ValueError(f"suite output escapes copilot_dir: {out_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    plat = platform_mode.strip().lower()
+    if plat == "auto":
+        plat = "windows" if os.name == "nt" else "linux"
+
+    target = find_proc_fn(None) if plat == "windows" else None
+    pm_exe = presentmon_exe_fn() if plat == "windows" else None
+    wp_results: list[dict[str, Any]] = []
+
+    def _run_suite() -> None:
+        for wp_name in waypoints:
+            wp_dir = out_dir / wp_name
+            wp_dir.mkdir(parents=True, exist_ok=True)
+            warp_res = warp_to_waypoint(wp_name, croot, data_dir, freeze_time=True)
+            target_seq = int((warp_res.get("bench_mod") or {}).get("seq") or 0)
+
+            # Wait up to 10s for directive ack when BenchCtrlV2 attached, then settle 20-30s for streaming
+            applied = False
+            waited = 0.0
+            while waited <= 10.0 + 1e-9:
+                cur_p = read_pose_fn()
+                if not cur_p.get("attached"):
+                    applied = True
+                    break
+                if int(cur_p.get("applied_seq") or 0) >= target_seq:
+                    applied = True
+                    break
+                sleep_fn(0.25)
+                waited += 0.25
+
+            slept = 0.0
+            stream_settled = True
+            stream_starved_max = 0
+            while slept < settle_f - 1e-9:
+                dt = min(1.0, settle_f - slept)
+                sleep_fn(dt)
+                slept += dt
+                sp = read_pose_fn()
+                if sp.get("attached"):
+                    starved = int(sp.get("stream_starved") or 0)
+                    stream_starved_max = max(stream_starved_max, starved)
+                    if slept >= settle_f - 1e-9:
+                        stream_settled = bool(sp.get("streaming_idle", starved == 0)) and (stream_starved_max == 0)
+
+            hook_meta: dict[str, Any] = {}
+            if runner_hook_fn is not None:
+                hook_meta = runner_hook_fn({"waypoint": wp_name, "out_dir": wp_dir, "platform": plat, "capture_s": capture_f})
+
+            pm_csv = wp_dir / f"{wp_name}_presentmon.csv"
+            pm_proc = None
+            pm_status = "linux_mangohud" if plat == "linux" else "skipped_not_found"
+            if plat == "windows" and target is not None and pm_exe is not None:
+                pm_cmd = [
+                    str(pm_exe),
+                    "--process_id", str(target["pid"]),
+                    "--timed", str(int(math.ceil(capture_f))),
+                    "--output_file", str(pm_csv),
+                    "--terminate_after_timed",
+                    "--no_console_stats",
+                ]
+                try:
+                    pm_proc = popen_fn(pm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_SUBPROC_WIN_KWARGS)
+                    pm_status = "started"
+                except OSError as exc:
+                    pm_status = f"start_failed:{exc}"
+
+            ref_pose = read_pose_fn()
+            any_orbit = bool(ref_pose.get("attached") and ref_pose.get("dominant_cam_kind") == 2)
+            all_matched = not any_orbit
+            if idle_orbit_guard and ref_pose.get("attached"):
+                cap_slept = 0.0
+                while cap_slept < capture_f - 1e-9:
+                    dt = min(0.5, capture_f - cap_slept)
+                    sleep_fn(dt)
+                    cap_slept += dt
+                    delta = compute_pose_delta(ref_pose, read_pose_fn())
+                    if delta["orbit_detected"]:
+                        any_orbit = True
+                    if not delta["pose_matched"]:
+                        all_matched = False
+            elif runner_hook_fn is None:
+                sleep_fn(capture_f)
+
+            if pm_proc is not None:
+                try:
+                    rc = pm_proc.wait(timeout=max(10.0, capture_f + 10.0))
+                    pm_status = f"exited:{rc}"
+                except Exception:
+                    pm_proc.terminate()
+                    pm_status = "terminated_timeout"
+
+            shimmer_res: dict[str, Any] | None = None
+            if shimmer_frames >= 2:
+                if plat == "windows" and target is not None:
+                    sh_out = capture_shimmer_burst(
+                        wp_name,
+                        frames=shimmer_frames,
+                        out_dir=wp_dir,
+                        find_proc_fn=find_proc_fn,
+                        capture_png_fn=capture_png_fn,
+                        sleep_fn=sleep_fn,
+                    )
+                    shimmer_res = sh_out.get("artifact_d_shimmer")
+                else:
+                    existing_burst = visual_gate.find_shimmer_burst(wp_dir)
+                    if len(existing_burst) >= 2:
+                        shimmer_res = visual_gate.score_shimmer_burst(
+                            existing_burst,
+                            out_heatmap_png=wp_dir / "shimmer_heatmap.png",
+                        )
+
+            try:
+                presentmon.find_presentmon_csv(wp_dir)
+                frame_stats = presentmon.summarize_run(wp_dir)
+            except FileNotFoundError:
+                frame_stats = {"present": False, "frames": 0}
+            vis_res = visual_gate.score_run_artifacts(wp_dir)
+
+            wp_results.append({
+                "waypoint": wp_name,
+                "applied": applied,
+                "settle_s": settle_f,
+                "capture_s": capture_f,
+                "stream_settled": stream_settled,
+                "stream_starved_max": stream_starved_max,
+                "pose_matched": all_matched,
+                "orbit_detected": any_orbit,
+                "presentmon_status": pm_status,
+                "frame_stats": frame_stats,
+                "visual_gate": vis_res,
+                "shimmer_gate": shimmer_res,
+                "hook_meta": hook_meta,
+            })
+
+    with _display_wake_lock(keep_awake and plat == "windows", set_exec_state_fn):
+        _run_suite()
+
+    summary = {
+        "ok": True,
+        "tier": 2,
+        "schema": 1,
+        "suite_name": clean_suite,
+        "platform": plat,
+        "timestamp_utc": _utc_now(),
+        "settle_s": settle_f,
+        "capture_s": capture_f,
+        "waypoint_count": len(wp_results),
+        "all_stream_settled": all(w["stream_settled"] for w in wp_results),
+        "all_pose_matched": all(w["pose_matched"] for w in wp_results),
+        "any_orbit_detected": any(w["orbit_detected"] for w in wp_results),
+        "waypoints": wp_results,
+    }
+    sum_path = out_dir / "tier2_waypoint_suite_summary.json"
+    tmp_path = out_dir / f".tier2_suite.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp_path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp_path, sum_path)
+    return summary

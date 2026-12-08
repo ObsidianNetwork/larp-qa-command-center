@@ -87,29 +87,10 @@ def _strip_code_and_urls(text: str) -> str:
     return cleaned
 
 
-def load_rules(rules_path: str | Path | None = None) -> tuple[dict[str, Any], str]:
-    """Load an optional `schema_version == 1` JSON ruleset or return built-in clean-room defaults."""
-    resolved_path: Path | None = None
-    if rules_path is not None:
-        resolved_path = Path(rules_path)
-    elif os.environ.get("LARP_QA_VOICE_RULES"):
-        resolved_path = Path(os.environ["LARP_QA_VOICE_RULES"])
-
-    if resolved_path is None:
-        return {
-            "schema_version": 1,
-            "profiles": dict(_DEFAULT_PROFILES),
-            "buzzwords": dict(_DEFAULT_BUZZWORDS),
-            "filler_phrases": dict(_DEFAULT_FILLER_PHRASES),
-            "us_to_au_spellings": {},
-            "banned_scale_claims": [],
-        }, "builtin"
-
-    if not resolved_path.is_file():
-        raise FileNotFoundError(f"voice rules JSON not found: {resolved_path}")
-    raw = json.loads(resolved_path.read_text(encoding="utf-8"))
+def _parse_rules_mapping(raw: Any, source_label: str) -> dict[str, Any]:
+    """Validate and merge a `schema_version == 1` rules mapping with clean-room defaults."""
     if not isinstance(raw, dict) or raw.get("schema_version") != 1:
-        raise ValueError(f"unsupported voice rules schema in {resolved_path} (expected schema_version: 1)")
+        raise ValueError(f"unsupported voice rules schema in {source_label} (expected schema_version: 1)")
 
     profiles = dict(_DEFAULT_PROFILES)
     if isinstance(raw.get("profiles"), dict):
@@ -136,7 +117,38 @@ def load_rules(rules_path: str | Path | None = None) -> tuple[dict[str, Any], st
         "filler_phrases": fillers,
         "us_to_au_spellings": au_map,
         "banned_scale_claims": scale_claims,
-    }, str(resolved_path)
+    }
+
+
+def load_rules(
+    rules_path: str | Path | None = None,
+    *,
+    rules_dict: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Load an optional `schema_version == 1` inline dict / JSON ruleset or return built-in defaults."""
+    if rules_dict is not None:
+        return _parse_rules_mapping(rules_dict, "inline"), "inline"
+
+    resolved_path: Path | None = None
+    if rules_path is not None:
+        resolved_path = Path(rules_path)
+    elif os.environ.get("LARP_QA_VOICE_RULES"):
+        resolved_path = Path(os.environ["LARP_QA_VOICE_RULES"])
+
+    if resolved_path is None:
+        return {
+            "schema_version": 1,
+            "profiles": dict(_DEFAULT_PROFILES),
+            "buzzwords": dict(_DEFAULT_BUZZWORDS),
+            "filler_phrases": dict(_DEFAULT_FILLER_PHRASES),
+            "us_to_au_spellings": {},
+            "banned_scale_claims": [],
+        }, "builtin"
+
+    if not resolved_path.is_file():
+        raise FileNotFoundError(f"voice rules JSON not found: {resolved_path}")
+    raw = json.loads(resolved_path.read_text(encoding="utf-8"))
+    return _parse_rules_mapping(raw, str(resolved_path)), str(resolved_path)
 
 
 def lint_text(
@@ -144,9 +156,10 @@ def lint_text(
     *,
     profile: str = "pr_and_dev",
     rules_path: str | Path | None = None,
+    rules_dict: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run clean-room AI-slop and voice-profile detectors over `text`."""
-    rules, source = load_rules(rules_path)
+    rules, source = load_rules(rules_path, rules_dict=rules_dict)
     profiles = rules["profiles"]
     if profile not in profiles:
         raise ValueError(f"unknown profile {profile!r}; available: {sorted(profiles)}")

@@ -29,15 +29,50 @@ def _run_gh(args: list[str]) -> str:
     return proc.stdout
 
 
+def _extract_gh_login(raw: str) -> str:
+    """Return the final non-empty stripped line from `gh api user --jq .login`, ignoring stdout preludes."""
+    lines = [ln.strip() for ln in str(raw or "").splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+def _loads_gh_json(raw: str, *, default: str = "{}") -> Any:
+    """Parse JSON from `gh` stdout, stripping any non-JSON prelude lines before the payload."""
+    text = str(raw or "").strip()
+    if not text:
+        return json.loads(default)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as first_exc:
+        decoder = json.JSONDecoder()
+        candidates = [0] + [i + 1 for i, ch in enumerate(text) if ch == "\n" and i + 1 < len(text)]
+        first_valid: Any | None = None
+        has_valid = False
+        for idx in candidates:
+            if text[idx] not in "{[":
+                continue
+            try:
+                obj, end = decoder.raw_decode(text, idx)
+            except json.JSONDecodeError:
+                continue
+            if not text[end:].strip():
+                return obj
+            if not has_valid:
+                first_valid = obj
+                has_valid = True
+        if has_valid:
+            return first_valid
+        raise first_exc
+
+
 def _discover_targets(repo: str, run_gh_fn: Callable[[list[str]], str]) -> tuple[str, list[dict[str, Any]]]:
-    login = run_gh_fn(["api", "user", "--jq", ".login"]).strip()
+    login = _extract_gh_login(run_gh_fn(["api", "user", "--jq", ".login"]))
     seen: dict[tuple[str, int], dict[str, Any]] = {}
     for kind, flag in (("pr", "--author"), ("pr", "--commenter"), ("issue", "--commenter")):
         raw = run_gh_fn([
             "search", f"{kind}s", "--repo", repo, flag, "@me",
             "--json", "number,title,state,updatedAt,url",
         ])
-        for row in json.loads(raw or "[]"):
+        for row in _loads_gh_json(raw, default="[]"):
             num = int(row["number"])
             key = ("issue" if kind == "issue" and key_not_pr(row) else "pr", num)
             if ("pr", num) in seen:
@@ -54,13 +89,13 @@ def _inspect_item(repo: str, kind: str, number: int, self_login: str, run_gh_fn:
     if kind == "pr":
         fields = "number,title,state,reviewDecision,mergeable,updatedAt,url,comments,reviews"
         raw = run_gh_fn(["pr", "view", str(number), "--repo", repo, "--json", fields])
-        data = json.loads(raw)
+        data = _loads_gh_json(raw)
         comments = data.get("comments") or []
         reviews = data.get("reviews") or []
     else:
         fields = "number,title,state,updatedAt,url,comments"
         raw = run_gh_fn(["issue", "view", str(number), "--repo", repo, "--json", fields])
-        data = json.loads(raw)
+        data = _loads_gh_json(raw)
         comments = data.get("comments") or []
         reviews = []
 
@@ -131,7 +166,7 @@ def check_pr_watch(
     spath = Path(state_path) if state_path else default_state_path()
 
     if items is not None:
-        login = self_login or gh_fn(["api", "user", "--jq", ".login"]).strip()
+        login = self_login or _extract_gh_login(gh_fn(["api", "user", "--jq", ".login"]))
         targets = items
     else:
         login, targets = _discover_targets(repo, gh_fn)
