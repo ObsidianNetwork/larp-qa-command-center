@@ -1512,6 +1512,24 @@ class TestLarpQaStandalone(unittest.TestCase):
             self.assertTrue(batch["wake_lock"])
             self.assertEqual(exec_states, [0x80000003, 0x80000000])
 
+    def test_v035_linux_posix_guards_and_scrub_home_path(self) -> None:
+        from unittest import mock
+
+        bad_linux_path = "/home/" + "alice/Github/larp-qa-command-center"
+        v_bad = scrub.scrub_text(bad_linux_path)
+        self.assertEqual([v["rule"] for v in v_bad], ["linux_home_path"])
+
+        self.assertEqual(scrub.scrub_text("/home/<user>/Github/repo"), [])
+        self.assertEqual(scrub.scrub_text("/home/user/repo"), [])
+
+        with mock.patch.object(copilot.os, "name", "posix"):
+            self.assertIsNone(copilot.find_running_larp())
+            self.assertEqual(copilot.read_bench_pose(), {"attached": False})
+        if copilot.os.name == "nt":
+            self.assertIn("creationflags", copilot._SUBPROC_WIN_KWARGS)
+        else:
+            self.assertEqual(copilot._SUBPROC_WIN_KWARGS, {})
+
 
 if __name__ == "__main__":
     unittest.main()

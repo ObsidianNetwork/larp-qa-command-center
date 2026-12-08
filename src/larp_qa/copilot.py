@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import ctypes
-from ctypes import wintypes
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -28,10 +27,16 @@ import threading
 import time
 from typing import Any, Callable, Iterator
 
+if os.name == "nt":
+    from ctypes import wintypes
+else:
+    wintypes = None  # type: ignore[assignment]
+
 from larp_qa import log_metrics, presentmon, visual_gate
 
 _SCENE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_SUBPROC_WIN_KWARGS: dict[str, Any] = {"creationflags": _CREATE_NO_WINDOW} if os.name == "nt" else {}
 _PW_RENDERFULLCONTENT = 0x00000002
 _ES_CONTINUOUS = 0x80000000
 _ES_SYSTEM_REQUIRED = 0x00000001
@@ -140,7 +145,7 @@ def find_running_larp(pid: int | None = None, *, exe_name: str = "larp.exe") -> 
         "Where-Object { [int64]$_.MainWindowHandle -ne 0 } | "
         "Select-Object Id, @{Name='MainWindowHandle';Expression={[int64]$_.MainWindowHandle}}, MainWindowTitle | ConvertTo-Json -Compress",
     ]
-    proc = subprocess.run(ps_cmd, capture_output=True, text=True, check=False, creationflags=_CREATE_NO_WINDOW)
+    proc = subprocess.run(ps_cmd, capture_output=True, text=True, check=False, **_SUBPROC_WIN_KWARGS)
     raw = (proc.stdout or "").strip()
     if not raw:
         return None
@@ -297,7 +302,7 @@ def copilot_capture(
             "--no_console_stats",
         ]
         try:
-            pm_proc = popen_fn(pm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+            pm_proc = popen_fn(pm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_SUBPROC_WIN_KWARGS)
             pm_status = "started"
         except OSError as exc:
             pm_status = f"start_failed:{exc}"
@@ -1028,7 +1033,7 @@ def run_tier2_4scene_batch(
                     "--no_console_stats",
                 ]
                 try:
-                    pm_proc = popen_fn(pm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+                    pm_proc = popen_fn(pm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_SUBPROC_WIN_KWARGS)
                     pm_status = "started"
                 except OSError as exc:
                     pm_status = f"start_failed:{exc}"

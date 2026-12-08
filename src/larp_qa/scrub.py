@@ -12,6 +12,7 @@ SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".venv", "venv", 
 # Patterns constructed cleanly to avoid self-matching during scrub-check on this repo.
 _RULES: list[tuple[str, re.Pattern[str]]] = [
     ("user_profile_path", re.compile(r"[A-Za-z]:[/\\]Users[/\\][A-Za-z0-9_.-]+", re.IGNORECASE)),
+    ("linux_home_path", re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/(?!user(?:/|$)|example(?:/|$))[A-Za-z0-9_.-]+/", re.IGNORECASE)),
     ("private_build_path", re.compile(r"(?:" + "larp-" + "on" + r"|" + "cargo_" + "target" + r"|[A-Za-z]:[/\\]" + "Down" + r"loads[/\\])", re.IGNORECASE)),
     ("secret_token", re.compile(r"(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|lin_api_[A-Za-z0-9]{10,}|Bearer\s+[A-Za-z0-9._-]{20,})")),
     ("shader_hash_16hex", re.compile(r"\b0x[0-9a-fA-F]{16}\b")),
