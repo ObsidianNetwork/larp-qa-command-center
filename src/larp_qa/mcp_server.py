@@ -91,6 +91,8 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["baseline_run"],
             "properties": {
                 "baseline_run": {"type": "string"},
+                "base2_ref": {"type": "string"},
+                "aba_interleave": {"type": "boolean"},
                 "commits": {"type": "array", "items": {"type": "string"}},
                 "runs_map": {"type": "object"},
                 "builds_dir": {"type": "string"},
@@ -266,6 +268,8 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None) -> dict[str, An
         return bisect.run_ab_compare(
             a["baseline_run"],
             head_ref,
+            base2_ref=a.get("base2_ref"),
+            aba_interleave=bool(a.get("aba_interleave", False)),
             runner_cmd=a.get("runner_cmd"),
             out_dir=a.get("out_dir"),
             adapter=a.get("adapter"),

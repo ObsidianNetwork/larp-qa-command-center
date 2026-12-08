@@ -51,9 +51,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_c.add_argument("--markdown", action="store_true")
     p_c.add_argument("--json", action="store_true")
 
-    p_ab = sub.add_parser("ab-compare", help="Paired A/B verdict (KEEP/HOLD) across PresentMon + play.log")
+    p_ab = sub.add_parser("ab-compare", help="Paired A/B (or A-B-A) verdict across PresentMon + play.log")
     p_ab.add_argument("--base", required=True)
     p_ab.add_argument("--head", required=True)
+    p_ab.add_argument("--base2", default=None, help="Optional closing control A2 for an A-B-A bracket")
+    p_ab.add_argument("--aba-interleave", action="store_true", help="Re-run base after head via --runner for A-B-A bracketing")
     p_ab.add_argument("--base-seal", type=Path, default=None)
     p_ab.add_argument("--head-seal", type=Path, default=None)
     p_ab.add_argument("--commit-range", default=None)
@@ -195,6 +197,8 @@ def main(argv: list[str] | None = None) -> int:
         res = bisect.run_ab_compare(
             args.base,
             args.head,
+            base2_ref=args.base2,
+            aba_interleave=args.aba_interleave,
             base_seal=args.base_seal,
             head_seal=args.head_seal,
             commit_range=args.commit_range,

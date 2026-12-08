@@ -215,10 +215,233 @@ def _invoke_runner(
     return out_dir
 
 
+def _reason_key(reason: str) -> str:
+    return reason.split("=", 1)[0].strip()
+
+
+def _detect_modal_shift(
+    side_a: dict[str, Any],
+    side_b: dict[str, Any],
+    play_a: dict[str, Any],
+    play_b: dict[str, Any],
+) -> dict[str, Any]:
+    """Detect scheduling/queue attractor shifts (`fps`, `submissions_inflight_max`, `gpu_wait`)."""
+    a_fps = side_a.get("fps_mean")
+    b_fps = side_b.get("fps_mean")
+    fps_spread_pct: float | None = None
+    if a_fps and b_fps and max(float(a_fps), float(b_fps)) > 0:
+        fps_spread_pct = round(100.0 * abs(float(b_fps) - float(a_fps)) / max(float(a_fps), float(b_fps)), 2)
+
+    am, bm = (play_a.get("memory") or {}), (play_b.get("memory") or {})
+    af, bf = (play_a.get("frame_3d") or {}), (play_b.get("frame_3d") or {})
+    inf_a = am.get("submissions_inflight_max")
+    inf_b = bm.get("submissions_inflight_max")
+    inf_shift = False
+    if inf_a is not None and inf_b is not None:
+        ia, ib = int(inf_a), int(inf_b)
+        hi, lo = max(ia, ib), min(ia, ib)
+        inf_shift = (hi - lo) >= 3 and (hi / max(1, lo)) >= 1.5
+
+    gw_a = af.get("gpu_wait_3d_med_ms")
+    gw_b = bf.get("gpu_wait_3d_med_ms")
+    gwait_delta_ms = round(float(gw_b) - float(gw_a), 2) if (gw_a is not None and gw_b is not None) else None
+
+    shifted = bool(
+        (fps_spread_pct is not None and fps_spread_pct >= 10.0)
+        or inf_shift
+        or (gwait_delta_ms is not None and abs(gwait_delta_ms) >= 3.0)
+    )
+    return {
+        "shifted": shifted,
+        "fps_spread_pct": fps_spread_pct,
+        "inflight_a": inf_a,
+        "inflight_b": inf_b,
+        "inflight_shift": inf_shift,
+        "gpu_wait_a_ms": gw_a,
+        "gpu_wait_b_ms": gw_b,
+        "gpu_wait_delta_ms": gwait_delta_ms,
+    }
+
+
+def _bracket_zero_overlap_pair(a1_val: float | None, a2_val: float | None, head_val: float | None, *, digits: int = 2) -> dict[str, Any]:
+    if a1_val is None or a2_val is None or head_val is None:
+        return {"present": False, "zero_overlap": False}
+    lo_ctrl = min(float(a1_val), float(a2_val))
+    hi_ctrl = max(float(a1_val), float(a2_val))
+    hv = float(head_val)
+    d_vs_hi = round(hv - hi_ctrl, digits)
+    d_vs_lo = round(hv - lo_ctrl, digits)
+    return {
+        "present": True,
+        "ctrl_min": round(lo_ctrl, digits),
+        "ctrl_max": round(hi_ctrl, digits),
+        "head": round(hv, digits),
+        "zero_overlap_higher": hv > hi_ctrl,
+        "zero_overlap_lower": hv < lo_ctrl,
+        "min_excess_above_ctrl": d_vs_hi,
+        "max_delta_vs_ctrl": d_vs_lo,
+    }
+
+
+def _evaluate_aba_bracket(
+    comp_a1_b: dict[str, Any],
+    comp_a2_b: dict[str, Any],
+    comp_a1_a2: dict[str, Any],
+    *,
+    v1: dict[str, Any],
+    v2: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Combine `A1 -> B` and `A2 -> B` verdicts with bimodal control drift detection."""
+    pl12 = comp_a1_a2.get("play_log") or {}
+    modal = _detect_modal_shift(
+        comp_a1_a2.get("base") or {},
+        comp_a1_a2.get("head") or {},
+        pl12.get("base") or {},
+        pl12.get("head") or {},
+    )
+    bimodal_control = bool(modal["shifted"])
+
+    r1_map = {_reason_key(r): r for r in v1.get("reasons", [])}
+    r2_map = {_reason_key(r): r for r in v2.get("reasons", [])}
+    common_keys = [k for k in r1_map if k in r2_map]
+    unconditional_reasons = [f"{r1_map[k]} [and vs base2: {r2_map[k]}]" for k in common_keys]
+    confounded_reasons: list[str] = []
+    for k, txt in r1_map.items():
+        if k not in r2_map:
+            confounded_reasons.append(f"A1_only:{txt}")
+    for k, txt in r2_map.items():
+        if k not in r1_map:
+            confounded_reasons.append(f"A2_only:{txt}")
+
+    pl1 = comp_a1_b.get("play_log") or {}
+    pl2 = comp_a2_b.get("play_log") or {}
+    prep_z = _bracket_zero_overlap_pair(
+        ((pl1.get("base") or {}).get("frame_3d") or {}).get("prep_3d_med_ms"),
+        ((pl2.get("base") or {}).get("frame_3d") or {}).get("prep_3d_med_ms"),
+        ((pl1.get("head") or {}).get("frame_3d") or {}).get("prep_3d_med_ms"),
+        digits=2,
+    )
+    card_z = _bracket_zero_overlap_pair(
+        ((pl1.get("base") or {}).get("memory") or {}).get("card_3d_med_mb"),
+        ((pl2.get("base") or {}).get("memory") or {}).get("card_3d_med_mb"),
+        ((pl1.get("head") or {}).get("memory") or {}).get("card_3d_med_mb"),
+        digits=1,
+    )
+    gpu_z = _bracket_zero_overlap_pair(
+        (comp_a1_b.get("base") or {}).get("gpu_busy_med_ms"),
+        (comp_a2_b.get("base") or {}).get("gpu_busy_med_ms"),
+        (comp_a1_b.get("head") or {}).get("gpu_busy_med_ms"),
+        digits=2,
+    )
+
+    warnings: list[dict[str, Any]] = list(v1.get("warnings") or [])
+    seen_codes = {w.get("code") for w in warnings}
+    for w in v2.get("warnings") or []:
+        if w.get("code") not in seen_codes:
+            warnings.append(w)
+            seen_codes.add(w.get("code"))
+
+    if bimodal_control:
+        warnings.append({
+            "code": "BIMODAL_CONTROL_REGIME",
+            "severity": "warn",
+            "detail": (
+                f"Control runs A1 vs A2 diverged (fps_spread={modal['fps_spread_pct']}%, "
+                f"inflight={modal['inflight_a']}->{modal['inflight_b']}, "
+                f"gpu_wait_delta={modal['gpu_wait_delta_ms']}ms); single-control non_prep_cpu deltas may reflect attractor shift."
+            ),
+        })
+
+    if confounded_reasons:
+        warnings.append({
+            "code": "ABA_CONFOUNDED_REGIME_METRIC",
+            "severity": "warn",
+            "detail": "Metrics failing against only one control run: " + "; ".join(confounded_reasons),
+        })
+
+    if not comp_a1_b.get("ok") or not comp_a2_b.get("ok"):
+        combined = {
+            "verdict": "INCONCLUSIVE",
+            "hold": True,
+            "reasons": ["missing_or_empty_aba_presentmon_frames"],
+            "warnings": warnings,
+            "policy": v1.get("policy"),
+        }
+    elif unconditional_reasons:
+        combined = {
+            "verdict": "HOLD",
+            "hold": True,
+            "reasons": unconditional_reasons,
+            "warnings": warnings,
+            "policy": v1.get("policy"),
+        }
+    elif confounded_reasons:
+        combined = {
+            "verdict": "INCONCLUSIVE",
+            "hold": True,
+            "reasons": ["aba_bimodal_control_confounded" if bimodal_control else "aba_single_control_only_regression", *confounded_reasons],
+            "warnings": warnings,
+            "policy": v1.get("policy"),
+        }
+    else:
+        combined = {
+            "verdict": "KEEP",
+            "hold": False,
+            "reasons": [],
+            "warnings": warnings,
+            "policy": v1.get("policy"),
+        }
+
+    aba_meta = {
+        "enabled": True,
+        "bimodal_control": bimodal_control,
+        "control_drift": modal,
+        "verdict_vs_base1": v1["verdict"],
+        "verdict_vs_base2": v2["verdict"],
+        "unconditional_reasons": unconditional_reasons,
+        "confounded_reasons": confounded_reasons,
+        "bimodal_free_signals": {
+            "prep_3d_med_ms": prep_z,
+            "card_3d_med_mb": card_z,
+            "gpu_busy_med_ms": gpu_z,
+        },
+        "compare_base2_head": comp_a2_b,
+        "compare_base1_base2": comp_a1_a2,
+    }
+    return combined, aba_meta
+
+
+def _format_aba_markdown(aba: dict[str, Any], *, a1_label: str, b_label: str, a2_label: str) -> str:
+    bf = aba.get("bimodal_free_signals") or {}
+    pz = bf.get("prep_3d_med_ms") or {}
+    cz = bf.get("card_3d_med_mb") or {}
+    gz = bf.get("gpu_busy_med_ms") or {}
+    cd = aba.get("control_drift") or {}
+    lines = [
+        "",
+        f"### A-B-A Control Bracket (`{a1_label}` / `{b_label}` / `{a2_label}`)",
+        f"- **Verdicts:** vs `{a1_label}` = `{aba.get('verdict_vs_base1')}`, vs `{a2_label}` = `{aba.get('verdict_vs_base2')}`, **Bimodal Control:** `{aba.get('bimodal_control')}`",
+        f"- **Control Drift (`{a1_label}` vs `{a2_label}`):** FPS spread `{cd.get('fps_spread_pct')}%`, inflight `{cd.get('inflight_a')} -> {cd.get('inflight_b')}`, GPUWait `{cd.get('gpu_wait_a_ms')} -> {cd.get('gpu_wait_b_ms')} ms`",
+    ]
+    if pz.get("present"):
+        lines.append(f"- **Bimodal-Free `prep_3d_med_ms`:** controls `[{pz['ctrl_min']}, {pz['ctrl_max']}]`, head `{pz['head']}`, min excess `{pz['min_excess_above_ctrl']:+.2f} ms`, zero-overlap `{pz['zero_overlap_higher']}`")
+    if cz.get("present"):
+        lines.append(f"- **Bimodal-Free `card_3d_med_mb`:** controls `[{cz['ctrl_min']}, {cz['ctrl_max']}]`, head `{cz['head']}`, min excess `{cz['min_excess_above_ctrl']:+.1f} MB`, zero-overlap `{cz['zero_overlap_higher']}`")
+    if gz.get("present"):
+        lines.append(f"- **Bimodal-Free `gpu_busy_med_ms`:** controls `[{gz['ctrl_min']}, {gz['ctrl_max']}]`, head `{gz['head']}`, min excess `{gz['min_excess_above_ctrl']:+.2f} ms`, zero-overlap `{gz['zero_overlap_higher']}`")
+    if aba.get("unconditional_reasons"):
+        lines.append("- **Unconditional Regressions:** " + "; ".join(aba["unconditional_reasons"]))
+    if aba.get("confounded_reasons"):
+        lines.append("- **Single-Control-Only / Regime-Confounded:** " + "; ".join(aba["confounded_reasons"]))
+    return "\n".join(lines) + "\n"
+
+
 def run_ab_compare(
     base_ref: str | Path,
     head_ref: str | Path,
     *,
+    base2_ref: str | Path | None = None,
+    aba_interleave: bool = False,
     base_seal: str | Path | None = None,
     head_seal: str | Path | None = None,
     commit_range: str | None = None,
@@ -232,9 +455,10 @@ def run_ab_compare(
     policy: VerdictPolicy | None = None,
     runner_fn: Callable[..., Path] | None = None,
 ) -> dict[str, Any]:
-    """Compare a baseline vs candidate run (or generate via `--runner`) and emit an A/B verdict."""
+    """Compare a baseline vs candidate run (plus optional A-B-A second control `base2_ref`) and emit a verdict."""
     b_path = Path(base_ref)
     h_path = Path(head_ref)
+    b2_path = Path(base2_ref) if base2_ref else None
 
     if runner_cmd or runner_fn:
         invoker = runner_fn or _invoke_runner
@@ -259,6 +483,26 @@ def run_ab_compare(
                 adapter=adapter,
                 worker=worker,
             )
+        if b2_path is None and aba_interleave:
+            b2_path = invoker(
+                runner_cmd or "",
+                label="base2",
+                commit=str(base_ref),
+                seal_dir=Path(base_seal) if base_seal else None,
+                out_dir=work_root / "base2",
+                adapter=adapter,
+                worker=worker,
+            )
+        elif b2_path is not None and not b2_path.exists():
+            b2_path = invoker(
+                runner_cmd or "",
+                label="base2",
+                commit=str(base2_ref),
+                seal_dir=Path(base_seal) if base_seal else None,
+                out_dir=work_root / "base2",
+                adapter=adapter,
+                worker=worker,
+            )
 
     comp = presentmon.compare_runs(b_path, h_path, from_s=from_s, to_s=to_s, stale_control_hours=stale_control_hours)
     h_triage = triage.triage_run(h_path) if h_path.is_dir() else None
@@ -266,14 +510,40 @@ def run_ab_compare(
     verdict = evaluate_ab_verdict(comp, policy=policy, head_triage=h_triage, pose_matched=pose_ok)
     md = presentmon.format_compare_markdown(comp, base_label=b_path.name, head_label=h_path.name)
 
+    aba_meta: dict[str, Any] | None = None
+    if b2_path is not None:
+        comp_a2 = presentmon.compare_runs(b2_path, h_path, from_s=from_s, to_s=to_s, stale_control_hours=stale_control_hours)
+        comp_aa = presentmon.compare_runs(b_path, b2_path, from_s=from_s, to_s=to_s, stale_control_hours=stale_control_hours)
+        v2 = evaluate_ab_verdict(comp_a2, policy=policy, head_triage=h_triage, pose_matched=pose_ok)
+        verdict, aba_meta = _evaluate_aba_bracket(comp, comp_a2, comp_aa, v1=verdict, v2=v2)
+        md += _format_aba_markdown(aba_meta, a1_label=b_path.name, b_label=h_path.name, a2_label=b2_path.name)
+    else:
+        pl_single = comp.get("play_log") or {}
+        modal_single = _detect_modal_shift(
+            comp.get("base") or {},
+            comp.get("head") or {},
+            pl_single.get("base") or {},
+            pl_single.get("head") or {},
+        )
+        if modal_single["inflight_shift"] and modal_single["gpu_wait_delta_ms"] is not None and abs(modal_single["gpu_wait_delta_ms"]) >= 3.0:
+            verdict.setdefault("warnings", []).append({
+                "code": "MODAL_REGIME_SHIFT_SUSPECT",
+                "severity": "info",
+                "detail": (
+                    f"inflight={modal_single['inflight_a']}->{modal_single['inflight_b']} and "
+                    f"gpu_wait_delta={modal_single['gpu_wait_delta_ms']:+.2f}ms; run with --base2 / --aba-interleave to confirm against A-B-A control bracket."
+                ),
+            })
+
     b_seal_meta = _resolve_seal_meta(base_seal)
     h_seal_meta = _resolve_seal_meta(head_seal)
     payload: dict[str, Any] = {
-        "ok": comp["ok"],
+        "ok": comp["ok"] and (b2_path is None or bool((aba_meta or {}).get("compare_base2_head", {}).get("ok"))),
         "schema": 1,
         "timestamp_utc": _utc_now(),
         "base_ref": str(base_ref),
         "head_ref": str(head_ref),
+        "base2_ref": str(b2_path) if b2_path is not None else None,
         "base_seal": b_seal_meta,
         "head_seal": h_seal_meta,
         "provenance": {
@@ -284,6 +554,7 @@ def run_ab_compare(
         "worker": worker,
         "adapter": adapter,
         "verdict": verdict,
+        "aba": aba_meta,
         "compare": comp,
         "head_triage": h_triage,
         "markdown": md,
