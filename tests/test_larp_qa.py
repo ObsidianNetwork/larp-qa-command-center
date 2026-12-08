@@ -1954,6 +1954,124 @@ class TestLarpQaStandalone(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_v039_input_script_cli_seal_file_and_proton_ab_bench_dry_run(self) -> None:
+        import os
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. `larp-qa input-script` CLI exposes generate_anti_orbit_script cleanly
+            script_out = root / "scripts" / "unattended.txt"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main([
+                    "input-script",
+                    "--out", str(script_out),
+                    "--press-a-times", "20,30,40",
+                    "--keepalive-start-s", "50",
+                    "--keepalive-end-s", "62",
+                    "--interval-s", "6",
+                    "--json",
+                ])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["press_a_times"], [20.0, 30.0, 40.0])
+            text = script_out.read_text(encoding="utf-8")
+            self.assertNotIn("\r", text)
+            self.assertIn("20.00s press A 250", text)
+            self.assertIn("40.00s press A 250", text)
+            self.assertIn("50.00s stick r 0.02 0.0", text)
+            self.assertIn("50.04s stick r -0.02 0.0", text)
+            self.assertIn("62.08s stick r 0 0", text)
+
+            # 2. `ab-compare` populates base_seal/head_seal for both seal dirs AND direct larp-seal.json file paths
+            b_run = root / "run_base"
+            h_run = root / "run_head"
+            b_run.mkdir()
+            h_run.mkdir()
+            for rdir, ft in ((b_run, 20.0), (h_run, 18.0)):
+                lines = ["TimeInSeconds,MsBetweenPresents,MsCPUBusy,MsGPUBusy"]
+                for i in range(40):
+                    lines.append(f"{i * (ft / 1000.0):.3f},{ft:.3f},6.0,14.0")
+                (rdir / "presentmon.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            b_seal_dir = root / "seal_base"
+            (b_seal_dir / "bin").mkdir(parents=True)
+            b_exe = b_seal_dir / "bin" / "larp.exe"
+            b_exe.write_bytes(b"MZbase")
+            b_sha = hashlib.sha256(b"MZbase").hexdigest()
+            (b_seal_dir / "larp-seal.json").write_text(
+                json.dumps({"tag": "base-tag", "commit_sha": "1111aaaa", "executable": str(b_exe), "executable_sha256": b_sha}),
+                encoding="utf-8",
+            )
+
+            h_seal_dir = root / "seal_head"
+            h_seal_dir.mkdir()
+            h_sha = hashlib.sha256(b"MZhead").hexdigest()
+            h_seal_file = h_seal_dir / "larp-seal.json"
+            # Cross-host seal where recorded executable path does not exist locally -> metadata & sha fallback still populate
+            h_seal_file.write_text(
+                json.dumps({"tag": "head-tag", "commit_sha": "2222bbbb", "executable": "/nonexistent/bin/larp.exe", "executable_sha256": h_sha}),
+                encoding="utf-8",
+            )
+
+            self.assertTrue(seal.check_seal(b_seal_dir / "larp-seal.json")["ok"])
+            ab_res = bisect.run_ab_compare(b_run, h_run, base_seal=b_seal_dir, head_seal=h_seal_file)
+            self.assertEqual(ab_res["base_seal"]["tag"], "base-tag")
+            self.assertEqual(ab_res["base_seal"]["commit_sha"], "1111aaaa")
+            self.assertEqual(ab_res["base_seal"]["executable_sha256"], b_sha)
+            self.assertEqual(ab_res["head_seal"]["tag"], "head-tag")
+            self.assertEqual(ab_res["head_seal"]["commit_sha"], "2222bbbb")
+            self.assertEqual(ab_res["head_seal"]["executable_sha256"], h_sha)
+            self.assertEqual(ab_res["provenance"]["base_commit"], "1111aaaa")
+            self.assertEqual(ab_res["provenance"]["head_commit"], "2222bbbb")
+
+            # 3. Generic scripts/proton-ab-bench.sh syntax, pure LF, and --dry-run
+            proton_sh = REPO_ROOT / "scripts" / "proton-ab-bench.sh"
+            self.assertTrue(proton_sh.is_file())
+            self.assertNotIn(b"\r", proton_sh.read_bytes())
+            if os.name == "posix" and shutil.which("bash"):
+                subprocess.run(["bash", "-n", str(proton_sh)], check=True)
+                fake_launch = root / "fake-launch.sh"
+                fake_launch.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8", newline="\n")
+                fake_launch.chmod(0o755)
+                (h_seal_dir / "larp.exe").write_bytes(b"MZhead")
+                dry = subprocess.run(
+                    [
+                        "bash", str(proton_sh),
+                        "--launch-script", str(fake_launch),
+                        "--base-bin", str(b_seal_dir / "bin"),
+                        "--head-bin", str(h_seal_dir),
+                        "--base-cache-dir", str(root / "cache-base"),
+                        "--head-cache-dir", str(root / "cache-head"),
+                        "--base-data-dir", str(root / "data-base"),
+                        "--head-data-dir", str(root / "data-head"),
+                        "--wineprefix", str(root / "pfx"),
+                        "--input-script", "auto",
+                        "--press-a-times", "25,35,45",
+                        "--wait-3d-draws", "1000",
+                        "--wait-3d-timeout", "240",
+                        "--auto-3d",
+                        "--cooldown", "15",
+                        "--no-gamemode",
+                        "--runs-dir", str(root / "qa-runs"),
+                        "--mangohud-dir", str(root / "mh"),
+                        "--tag", "dry-check",
+                        "--dry-run",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("Proton A-B-A Benchmark Plan", dry.stdout)
+                self.assertIn("--auto-3d", dry.stdout)
+                self.assertIn("--no-gamemode", dry.stdout)
+                self.assertIn("LARP_INPUT_SCRIPT=Z:", dry.stdout)
+                self.assertIn(f"--head-seal \"{h_seal_file}\"", dry.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

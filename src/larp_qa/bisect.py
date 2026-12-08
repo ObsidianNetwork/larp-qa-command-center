@@ -226,15 +226,28 @@ def _resolve_seal_meta(seal_or_build: str | Path | None) -> dict[str, Any] | Non
     if not seal_or_build:
         return None
     p = Path(seal_or_build)
-    if not (p / "larp-seal.json").is_file():
+    if p.is_file():
+        seal_dir = p.parent
+        seal_file = p
+    elif (p / "larp-seal.json").is_file():
+        seal_dir = p
+        seal_file = p / "larp-seal.json"
+    else:
         return None
-    chk = seal.check_seal(p)
+    chk = seal.check_seal(seal_file)
+    exec_sha = chk["checks"].get("executable_sha256")
+    if not exec_sha:
+        try:
+            exec_sha = json.loads(seal_file.read_text(encoding="utf-8")).get("executable_sha256")
+        except (OSError, json.JSONDecodeError):
+            pass
     return {
-        "seal_dir": str(p),
+        "seal_dir": str(seal_dir),
+        "seal_file": str(seal_file),
         "ok": chk["ok"],
         "tag": chk["checks"].get("tag"),
         "commit_sha": chk["checks"].get("commit_sha"),
-        "executable_sha256": chk["checks"].get("executable_sha256"),
+        "executable_sha256": exec_sha,
     }
 
 

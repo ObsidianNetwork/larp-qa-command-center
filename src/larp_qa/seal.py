@@ -27,8 +27,12 @@ def check_seal(
     sdir = Path(seal_dir)
     errors: list[str] = []
     warnings: list[str] = []
+    if sdir.is_file():
+        seal_file = sdir
+        sdir = sdir.parent
+    else:
+        seal_file = sdir / "larp-seal.json"
     checks: dict[str, Any] = {"seal_dir": str(sdir)}
-    seal_file = sdir / "larp-seal.json"
     if not seal_file.is_file():
         return {"ok": False, "errors": [f"missing {seal_file}"], "warnings": warnings, "checks": checks}
 

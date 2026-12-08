@@ -174,6 +174,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--rules", type=Path, default=None, help="Optional schema_version=1 voice_rules.json")
     p_cl.add_argument("--json", action="store_true")
 
+    p_is = sub.add_parser("input-script", help="Generate unattended LARP_INPUT_SCRIPT with boot press-A and anti-orbit keepalive")
+    p_is.add_argument("--out", type=Path, required=True)
+    p_is.add_argument("--press-a-times", default="25,35,45,55,65")
+    p_is.add_argument("--keepalive-start-s", type=float, default=75.0)
+    p_is.add_argument("--keepalive-end-s", type=float, default=480.0)
+    p_is.add_argument("--interval-s", type=float, default=6.0)
+    p_is.add_argument("--json", action="store_true")
+
     sub.add_parser("mcp", help="Run stdlib JSON-RPC 2.0 stdio MCP server (12 tools)")
     return ap
 
@@ -332,6 +340,27 @@ def main(argv: list[str] | None = None) -> int:
             res = voice_lint.lint_text(sys.stdin.read(), profile=args.profile, rules_path=args.rules)
         _emit(res, as_json=args.json, summary=f"ok={res['ok']} profile={res['profile']} issues={res['issue_count']}")
         return 0 if res["ok"] else 1
+    if args.cmd == "input-script":
+        press_a = [float(x.strip()) for x in str(args.press_a_times).split(",") if x.strip()]
+        out_p = copilot.generate_anti_orbit_script(
+            args.out,
+            press_a_times=press_a,
+            keepalive_start_s=args.keepalive_start_s,
+            keepalive_end_s=args.keepalive_end_s,
+            interval_s=args.interval_s,
+        )
+        line_count = len(out_p.read_text(encoding="utf-8").splitlines())
+        res = {
+            "ok": True,
+            "path": str(out_p),
+            "press_a_times": press_a,
+            "keepalive_start_s": args.keepalive_start_s,
+            "keepalive_end_s": args.keepalive_end_s,
+            "interval_s": args.interval_s,
+            "line_count": line_count,
+        }
+        _emit(res, as_json=args.json, summary=f"ok=True lines={line_count} out={out_p}")
+        return 0
     if args.cmd == "mcp":
         return mcp_server.serve_stdio()
     return 2
