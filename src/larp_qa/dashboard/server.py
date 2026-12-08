@@ -298,8 +298,9 @@ def make_server(
                 hr = (qs.get("head_run") or [""])[0]
                 try:
                     from_s = float((qs.get("from_s") or ["0"])[0])
+                    stale_hours = float((qs.get("stale_hours") or ["2.0"])[0])
                 except ValueError:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid from_s"})
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid from_s or stale_hours"})
                     return
                 base_dir = _resolve_run(bb, br)
                 head_dir = _resolve_run(hb, hr)
@@ -307,7 +308,7 @@ def make_server(
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid base or head run"})
                     return
                 try:
-                    comp = presentmon.compare_runs(base_dir, head_dir, from_s=from_s)
+                    comp = presentmon.compare_runs(base_dir, head_dir, from_s=from_s, stale_control_hours=stale_hours)
                     h_tri = triage.triage_run(head_dir)
                     pose_ok = bisect._load_batch_pose_ok(head_dir)
                     verdict = bisect.evaluate_ab_verdict(comp, head_triage=h_tri, pose_matched=pose_ok)

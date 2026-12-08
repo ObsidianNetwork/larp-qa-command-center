@@ -209,6 +209,9 @@ function renderAttention(builds, compPayload, prWatch, pose) {
   if (compPayload?.verdict?.hold) {
     alerts.push(["bad", `Compare Verdict HOLD: ${(compPayload.verdict.reasons || []).join("; ")}`]);
   }
+  for (const w of compPayload?.compare?.warnings || []) {
+    alerts.push(["warn", `${w.code}: ${w.detail}`]);
+  }
   if (pose?.attached && pose?.orbit_detected) {
     alerts.push(["warn", "BenchCtrlV2 idle orbit camera detected!"]);
   }
@@ -265,12 +268,20 @@ function renderCompareTables(payload, baseLabel, headLabel) {
   const badges = document.getElementById("p99-badges");
   if (badges) {
     badges.innerHTML = "";
-    for (const [txt, k] of [
+    const badgeList = [
       [`FPS: ${b.fps_mean ?? "n/a"} -> ${h.fps_mean ?? "n/a"}`, "sky"],
       [`p99: ${b.ft_p99_ms ?? "n/a"} -> ${h.ft_p99_ms ?? "n/a"} ms`, "plain"],
       [`CPUBusy: ${fmtSigned(d.cpu_busy_med_ms, " ms")}`, (d.cpu_busy_med_ms ?? 0) > 1.5 ? "bad" : "ok"],
       [`GPUBusy: ${fmtSigned(d.gpu_busy_med_ms, " ms")}`, (d.gpu_busy_med_ms ?? 0) > 1.5 ? "bad" : "ok"],
-    ]) {
+    ];
+    for (const w of comp?.warnings || []) {
+      badgeList.push([`${w.code}${w.age_hours != null ? ` (${w.age_hours}h)` : ""}`, "warn"]);
+    }
+    const epFb = comp?.play_log?.diagnostics?.head?.epoch_mismatch_fallbacks;
+    if (epFb != null && epFb > 0) {
+      badgeList.push([`EpochFallback: ${epFb}`, "warn"]);
+    }
+    for (const [txt, k] of badgeList) {
       badges.appendChild(badge(txt, k));
     }
   }

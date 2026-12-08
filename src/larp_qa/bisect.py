@@ -114,7 +114,13 @@ def evaluate_ab_verdict(
         reasons.append("pose_mismatch_or_orbit_detected")
 
     verdict = "HOLD" if reasons else "KEEP"
-    return {"verdict": verdict, "hold": bool(reasons), "reasons": reasons, "policy": asdict(pol)}
+    return {
+        "verdict": verdict,
+        "hold": bool(reasons),
+        "reasons": reasons,
+        "warnings": list(comp.get("warnings") or []),
+        "policy": asdict(pol),
+    }
 
 
 def _resolve_seal_meta(seal_or_build: str | Path | None) -> dict[str, Any] | None:
@@ -166,12 +172,14 @@ def run_ab_compare(
     *,
     base_seal: str | Path | None = None,
     head_seal: str | Path | None = None,
+    commit_range: str | None = None,
     runner_cmd: str | None = None,
     out_dir: str | Path | None = None,
     adapter: str | None = None,
     worker: str | None = None,
     from_s: float = 0.0,
     to_s: float | None = None,
+    stale_control_hours: float = 2.0,
     policy: VerdictPolicy | None = None,
     runner_fn: Callable[..., Path] | None = None,
 ) -> dict[str, Any]:
@@ -203,20 +211,27 @@ def run_ab_compare(
                 worker=worker,
             )
 
-    comp = presentmon.compare_runs(b_path, h_path, from_s=from_s, to_s=to_s)
+    comp = presentmon.compare_runs(b_path, h_path, from_s=from_s, to_s=to_s, stale_control_hours=stale_control_hours)
     h_triage = triage.triage_run(h_path) if h_path.is_dir() else None
     pose_ok = _load_batch_pose_ok(h_path) if h_path.is_dir() else None
     verdict = evaluate_ab_verdict(comp, policy=policy, head_triage=h_triage, pose_matched=pose_ok)
     md = presentmon.format_compare_markdown(comp, base_label=b_path.name, head_label=h_path.name)
 
+    b_seal_meta = _resolve_seal_meta(base_seal)
+    h_seal_meta = _resolve_seal_meta(head_seal)
     payload: dict[str, Any] = {
         "ok": comp["ok"],
         "schema": 1,
         "timestamp_utc": _utc_now(),
         "base_ref": str(base_ref),
         "head_ref": str(head_ref),
-        "base_seal": _resolve_seal_meta(base_seal),
-        "head_seal": _resolve_seal_meta(head_seal),
+        "base_seal": b_seal_meta,
+        "head_seal": h_seal_meta,
+        "provenance": {
+            "commit_range": commit_range,
+            "base_commit": (b_seal_meta or {}).get("commit_sha"),
+            "head_commit": (h_seal_meta or {}).get("commit_sha"),
+        },
         "worker": worker,
         "adapter": adapter,
         "verdict": verdict,
@@ -244,6 +259,8 @@ def bisect_builds(
     worker: str | None = None,
     from_s: float = 0.0,
     to_s: float | None = None,
+    stale_control_hours: float = 2.0,
+    interleaved: bool = False,
     policy: VerdictPolicy | None = None,
     runner_fn: Callable[..., Path] | None = None,
 ) -> dict[str, Any]:
@@ -263,6 +280,18 @@ def bisect_builds(
         if commit in cache:
             return cache[commit]
         seal_dir = (broot / commit) if (broot and (broot / commit / "larp-seal.json").is_file()) else None
+        pair_base = base_p
+        if interleaved and invoker is not None:
+            ctrl_out = (Path(out_dir) / "runs" / f"ctrl_{commit}") if out_dir else Path.cwd() / "bisect_runs" / f"ctrl_{commit}"
+            pair_base = invoker(
+                runner_cmd or "",
+                label=f"ctrl_{commit}",
+                commit="baseline",
+                seal_dir=None,
+                out_dir=ctrl_out,
+                adapter=adapter,
+                worker=worker,
+            )
         run_dir = rmap.get(commit)
         if run_dir is None:
             if invoker is None:
@@ -278,21 +307,25 @@ def bisect_builds(
                 worker=worker,
             )
         ab = run_ab_compare(
-            base_p,
+            pair_base,
             run_dir,
             head_seal=seal_dir,
+            commit_range=f"{commits[0]}..{commit}",
             adapter=adapter,
             worker=worker,
             from_s=from_s,
             to_s=to_s,
+            stale_control_hours=stale_control_hours,
             policy=policy,
         )
         step_rec = {
             "commit": commit,
+            "control_dir": str(pair_base),
             "run_dir": str(run_dir),
             "verdict": ab["verdict"]["verdict"],
             "hold": ab["verdict"]["hold"],
             "reasons": ab["verdict"]["reasons"],
+            "warnings": ab["verdict"].get("warnings", []),
             "fps_delta": ab["compare"]["delta"].get("fps_mean"),
             "cpu_busy_delta_ms": ab["compare"]["delta"].get("cpu_busy_med_ms"),
             "prep_delta_ms": (ab["compare"].get("play_log") or {}).get("delta", {}).get("prep_3d_med_ms"),
@@ -312,6 +345,7 @@ def bisect_builds(
             "status": "NO_REGRESSION_AT_HEAD",
             "first_bad": None,
             "last_good": commits[hi],
+            "interleaved": bool(interleaved),
             "steps": steps,
         }
     else:
@@ -329,6 +363,7 @@ def bisect_builds(
             "status": status,
             "first_bad": commits[lo] if status == "FIRST_BAD_IS_BASELINE" else commits[hi],
             "last_good": None if status == "FIRST_BAD_IS_BASELINE" else commits[lo],
+            "interleaved": bool(interleaved),
             "steps": steps,
             "timestamp_utc": _utc_now(),
         }

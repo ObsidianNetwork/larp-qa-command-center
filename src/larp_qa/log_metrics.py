@@ -52,6 +52,10 @@ _SHADOW_MEM_RE = re.compile(
 
 _PIPELINES_DONE_RE = re.compile(r"pipelines:\s+every\s+queued\s+one\s+is\s+made", re.IGNORECASE)
 _KV_INT_RE = re.compile(r"\b([a-z0-9_]+)=(\d+)\b")
+_DIAG_LINE_RE = re.compile(r"(?:\bdiagnostics?\b(?:\s+timing)?\s*[:|]|\[diagnostics?\])", re.IGNORECASE)
+_DIAG_MS_RE = re.compile(r"\b([a-z][a-z0-9_.-]*)\s*[=:]\s*(\d+(?:\.\d+)?)\s*ms\b", re.IGNORECASE)
+_EPOCH_KV_RE = re.compile(r"\bepoch_mismatch(?:_fallbacks)?=(\d+)\b", re.IGNORECASE)
+_EPOCH_MISMATCH_RE = re.compile(r"\bepoch[\s_-]*mismatch(?:es)?(?:\b|[^\n]*\bfallback)", re.IGNORECASE)
 
 DEFAULT_3D_MIN_DRAWS = 100
 
@@ -138,12 +142,27 @@ def parse_play_log(run_or_log: str | Path, *, min_3d_draws: int = DEFAULT_3D_MIN
     obj_wait_vals: list[int] = []
 
     pipeline_stats: dict[str, int] = {}
+    diag_samples: dict[str, list[float]] = {}
+    diag_line_count = 0
+    epoch_mismatch_kv: int | None = None
+    epoch_mismatch_events = 0
 
     for raw in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = _ANSI_RE.sub("", raw).strip()
         if not line:
             continue
         ts = _parse_ts(line)
+
+        m_ep_kv = _EPOCH_KV_RE.search(line)
+        if m_ep_kv:
+            epoch_mismatch_kv = max(epoch_mismatch_kv or 0, int(m_ep_kv.group(1)))
+        elif _EPOCH_MISMATCH_RE.search(line):
+            epoch_mismatch_events += 1
+
+        if _DIAG_LINE_RE.search(line):
+            diag_line_count += 1
+            for k, val_str in _DIAG_MS_RE.findall(line):
+                diag_samples.setdefault(k.lower(), []).append(float(val_str))
 
         m_f = _FRAME_RE.search(line)
         if m_f:
@@ -250,6 +269,12 @@ def parse_play_log(run_or_log: str | Path, *, min_3d_draws: int = DEFAULT_3D_MIN
             "shader_cache_misses": pipeline_stats.get("shader_cache_misses"),
             "pipeline_queue_peak": pipeline_stats.get("pipeline_queue_peak"),
         },
+        "diagnostics": {
+            "present": bool(diag_samples or epoch_mismatch_kv is not None or epoch_mismatch_events > 0),
+            "sample_lines": diag_line_count,
+            "epoch_mismatch_fallbacks": epoch_mismatch_kv if epoch_mismatch_kv is not None else (epoch_mismatch_events if epoch_mismatch_events > 0 else 0),
+            "timings_med_ms": {k: _med(vals, 2) for k, vals in sorted(diag_samples.items())},
+        },
     }
 
 
@@ -283,11 +308,18 @@ def compare_play_logs(
     bf, hf = b.get("frame_3d", {}), h.get("frame_3d", {})
     bm, hm = b.get("memory", {}), h.get("memory", {})
     bp, hp = b.get("pipelines", {}), h.get("pipelines", {})
+    bd, hd = b.get("diagnostics", {}), h.get("diagnostics", {})
 
     b_prep = bf.get("prep_3d_med_ms")
     h_prep = hf.get("prep_3d_med_ms")
     b_non_prep = _non_prep_cpu(base_cpu_busy_ms, b_prep)
     h_non_prep = _non_prep_cpu(head_cpu_busy_ms, h_prep)
+
+    bd_timings = bd.get("timings_med_ms") or {}
+    hd_timings = hd.get("timings_med_ms") or {}
+    diag_deltas: dict[str, float | None] = {}
+    for k in sorted(set(bd_timings) | set(hd_timings)):
+        diag_deltas[k] = _delta(bd_timings.get(k), hd_timings.get(k), 2)
 
     delta = {
         "prep_3d_med_ms": _delta(b_prep, h_prep, 2),
@@ -303,6 +335,7 @@ def compare_play_logs(
         "objects_waiting_max": _delta(bm.get("objects_waiting_max"), hm.get("objects_waiting_max"), 0),
         "created_without_blob": _delta(bp.get("created_without_blob"), hp.get("created_without_blob"), 0),
         "shader_cache_misses": _delta(bp.get("shader_cache_misses"), hp.get("shader_cache_misses"), 0),
+        "epoch_mismatch_fallbacks": _delta(bd.get("epoch_mismatch_fallbacks"), hd.get("epoch_mismatch_fallbacks"), 0),
     }
 
     flags: list[dict[str, Any]] = []
@@ -372,6 +405,14 @@ def compare_play_logs(
             "detail": f"head created_without_blob={h_cwb}",
         })
 
+    h_ep = hd.get("epoch_mismatch_fallbacks") or 0
+    if h_ep > 0:
+        flags.append({
+            "code": "EPOCH_MISMATCH_FALLBACK",
+            "severity": "warn",
+            "detail": f"head epoch_mismatch_fallbacks={h_ep}",
+        })
+
     return {
         "present": bool(b and h),
         "base_present": bool(b),
@@ -379,6 +420,11 @@ def compare_play_logs(
         "base": b,
         "head": h,
         "delta": delta,
+        "diagnostics": {
+            "base": bd,
+            "head": hd,
+            "timings_delta_ms": diag_deltas,
+        },
         "decomposition": {
             "base_cpu_busy_ms": base_cpu_busy_ms,
             "head_cpu_busy_ms": head_cpu_busy_ms,

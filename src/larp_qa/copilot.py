@@ -521,12 +521,25 @@ def write_live_ctrl(data_dir: str | Path, settings: dict[str, Any]) -> dict[str,
 
 
 def trigger_passes_now(capture_dir: str | Path) -> dict[str, Any]:
-    """Write `<capture_dir>/passes_now` trigger file for the `<100 ms` key-buffer tap."""
+    """Write `passes_now` trigger file(s), auto-detecting `<scene>/captures/` when present."""
     cdir = Path(capture_dir)
     cdir.mkdir(parents=True, exist_ok=True)
-    trig = cdir / "passes_now"
-    trig.write_text(_utc_now() + "\n", encoding="utf-8", newline="\n")
-    return {"ok": True, "path": str(trig), "timestamp_utc": _utc_now()}
+    ts = _utc_now()
+    cap_sub = cdir / "captures"
+    auto_detected = cdir.name.lower() != "captures" and cap_sub.is_dir()
+    targets: list[Path] = [cap_sub, cdir] if auto_detected else [cdir]
+    written: list[str] = []
+    for tdir in targets:
+        trig = tdir / "passes_now"
+        trig.write_text(ts + "\n", encoding="utf-8", newline="\n")
+        written.append(str(trig))
+    return {
+        "ok": True,
+        "path": written[0],
+        "paths": written,
+        "auto_detected_captures": auto_detected,
+        "timestamp_utc": ts,
+    }
 
 
 BENCH_CTRL_MAPPING = "Local\\LarpBenchCtrlV1"
@@ -883,6 +896,9 @@ def run_tier2_4scene_batch(
     capture_s: float = 15.0,
     idle_orbit_guard: bool = True,
     log_path: str | Path | None = None,
+    commit_sha: str | None = None,
+    commit_range: str | None = None,
+    interleaved_control: str | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     read_pose_fn: Callable[[], dict[str, Any]] = read_bench_pose,
     find_proc_fn: Callable[[int | None], dict[str, Any] | None] = find_running_larp,
@@ -1057,6 +1073,11 @@ def run_tier2_4scene_batch(
         "settle_s": settle_f,
         "capture_s": capture_f,
         "idle_orbit_guard": bool(idle_orbit_guard),
+        "provenance": {
+            "commit_sha": commit_sha,
+            "commit_range": commit_range,
+            "interleaved_control": interleaved_control,
+        },
         "scene_count": len(scene_results),
         "all_pose_matched": all(s["pose_matched"] for s in scene_results),
         "any_orbit_detected": any(s["orbit_detected"] for s in scene_results),
@@ -1069,3 +1090,41 @@ def run_tier2_4scene_batch(
     os.replace(tmp_path, sum_path)
     _emit({"scene_index": len(scenes), "scene_count": len(scenes), "scene_name": "", "phase": "done", "pose_matched": summary["all_pose_matched"], "orbit_detected": summary["any_orbit_detected"]})
     return summary
+
+
+def run_interleaved_4scene_pair(
+    control_prefix: str,
+    candidate_prefix: str,
+    data_dir: str | Path,
+    copilot_dir: str | Path,
+    *,
+    commit_range: str | None = None,
+    **batch_kwargs: Any,
+) -> dict[str, Any]:
+    """Run back-to-back paired control vs candidate 4-scene batches to eliminate multi-hour baseline drift."""
+    ctrl = run_tier2_4scene_batch(
+        control_prefix,
+        data_dir,
+        copilot_dir,
+        interleaved_control=None,
+        **batch_kwargs,
+    )
+    if not ctrl.get("ok"):
+        return {"ok": False, "interleaved": True, "control": ctrl, "candidate": None, "compare": None}
+    cand = run_tier2_4scene_batch(
+        candidate_prefix,
+        data_dir,
+        copilot_dir,
+        commit_range=commit_range,
+        interleaved_control=control_prefix,
+        **batch_kwargs,
+    )
+    croot = Path(copilot_dir).resolve()
+    comp = presentmon.compare_runs(croot / control_prefix, croot / candidate_prefix) if cand.get("ok") else None
+    return {
+        "ok": bool(ctrl.get("ok") and cand.get("ok")),
+        "interleaved": True,
+        "control": ctrl,
+        "candidate": cand,
+        "compare": comp,
+    }

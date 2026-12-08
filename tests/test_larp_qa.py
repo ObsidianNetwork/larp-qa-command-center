@@ -1087,7 +1087,7 @@ class TestLarpQaStandalone(unittest.TestCase):
 
             # MCP stdio JSON-RPC checks (11 tools in 8..12)
             init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.0")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.1")
             list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
             self.assertGreaterEqual(len(tool_names), 8)
@@ -1155,6 +1155,169 @@ class TestLarpQaStandalone(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_v031_workflow_and_diagnostics(self) -> None:
+        from PIL import Image
+        import numpy as np
+        from larp_qa import ops_summary
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            croot = root / "copilot"
+            broot = root / "builds"
+
+            # 1. passes_now auto-detects <scene>/captures/ and writes both triggers
+            scene_dir = croot / "sunlit-noon"
+            cap_dir = scene_dir / "captures"
+            cap_dir.mkdir(parents=True)
+            res_pn = copilot.trigger_passes_now(scene_dir)
+            self.assertTrue(res_pn["ok"])
+            self.assertTrue(res_pn["auto_detected_captures"])
+            self.assertTrue((cap_dir / "passes_now").is_file())
+            self.assertTrue((scene_dir / "passes_now").is_file())
+
+            # Verify HTTP POST /api/copilot/passes-now on ephemeral port=0
+            broot.mkdir(parents=True, exist_ok=True)
+            srv = dash_server.make_server(broot, copilot_dir=croot, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                req_pn = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/copilot/passes-now",
+                    data=json.dumps({"scene": "sunlit-noon"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": f"http://127.0.0.1:{port}",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_pn, timeout=5) as pn_resp:
+                    pn_json = json.loads(pn_resp.read().decode("utf-8"))
+                    self.assertTrue(pn_json["ok"])
+                    self.assertTrue(pn_json["auto_detected_captures"])
+                    self.assertTrue(pn_json["path"].endswith(str(Path("captures") / "passes_now")))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 2. CONTROL_STALE > 2h detection in compare_runs, evaluate_ab_verdict, and Markdown
+            old_run = broot / "b1" / "runs" / "ctrl-old"
+            new_run = broot / "b1" / "runs" / "cand-new"
+            fresh_ctrl = broot / "b1" / "runs" / "ctrl-fresh"
+            for rdir, ts in (
+                (old_run, "2026-12-08T01:00:00Z"),
+                (fresh_ctrl, "2026-12-08T05:30:00Z"),
+                (new_run, "2026-12-08T06:00:00Z"),
+            ):
+                rdir.mkdir(parents=True)
+                (rdir / "presentmon.csv").write_text(
+                    "CPUStartTime,FrameTime,CPUBusy,GPUBusy\n0.0,16.0,6.0,12.0\n16.0,16.0,6.0,12.0\n",
+                    encoding="utf-8",
+                )
+                (rdir / "batch_4scene_summary.json").write_text(
+                    json.dumps({"ok": True, "timestamp_utc": ts}),
+                    encoding="utf-8",
+                )
+
+            comp_stale = presentmon.compare_runs(old_run, new_run, stale_control_hours=2.0)
+            self.assertEqual(comp_stale["control_age_hours"], 5.0)
+            self.assertEqual([w["code"] for w in comp_stale["warnings"]], ["CONTROL_STALE"])
+            verdict_stale = bisect.evaluate_ab_verdict(comp_stale)
+            self.assertEqual([w["code"] for w in verdict_stale["warnings"]], ["CONTROL_STALE"])
+            md_stale = presentmon.format_compare_markdown(comp_stale)
+            self.assertIn("CONTROL_STALE", md_stale)
+
+            comp_fresh = presentmon.compare_runs(fresh_ctrl, new_run, stale_control_hours=2.0)
+            self.assertEqual(comp_fresh["control_age_hours"], 0.5)
+            self.assertEqual(comp_fresh["warnings"], [])
+
+            # 3. bisect interleaved control pairing + commit_range provenance
+            calls: list[str] = []
+
+            def fake_runner(
+                cmd: str,
+                *,
+                label: str,
+                commit: str,
+                seal_dir: Path | None,
+                out_dir: Path,
+                adapter: str | None = None,
+                worker: str | None = None,
+            ) -> Path:
+                calls.append(f"{label}:{commit}")
+                out_dir.mkdir(parents=True, exist_ok=True)
+                ft = "25.0" if commit == "c2" else "16.0"
+                (out_dir / "presentmon.csv").write_text(
+                    f"CPUStartTime,FrameTime,CPUBusy,GPUBusy\n0.0,{ft},6.0,12.0\n20.0,{ft},6.0,12.0\n",
+                    encoding="utf-8",
+                )
+                (out_dir / "batch_4scene_summary.json").write_text(
+                    json.dumps({"ok": True, "timestamp_utc": "2026-12-08T06:00:00Z"}),
+                    encoding="utf-8",
+                )
+                return out_dir
+
+            bi = bisect.bisect_builds(
+                ["c1", "c2"],
+                baseline_run=fresh_ctrl,
+                out_dir=root / "bisect_out",
+                interleaved=True,
+                runner_fn=fake_runner,
+            )
+            self.assertTrue(bi["ok"])
+            self.assertTrue(bi["interleaved"])
+            self.assertEqual(bi["first_bad"], "c2")
+            self.assertIn("ctrl_c2:baseline", calls)
+            self.assertTrue(all("control_dir" in s for s in bi["steps"]))
+
+            # 4. ops_summary <200 KB compact manifest + triage integration
+            ops_file = new_run / "frame-001-ops.txt"
+            lines = [f"DrawIndexedInstanced(3, 1, 0, 0, 0) fmt=DXGI_FORMAT_R11G11B10_FLOAT hash={i:016x}" for i in range(400)]
+            lines.extend([
+                "Dispatch(16, 16, 1) hash=aaaaaaaaaaaaaaaa",
+                "DispatchRays(8, 8, 1) hash=bbbbbbbbbbbbbbbb",
+                "ResourceBarrier(1)",
+                "CopyBufferRegion()",
+            ])
+            ops_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            ops_res = ops_summary.summarize_ops_log(ops_file, out_json=new_run / "ops_summary.json", max_bytes=4096)
+            self.assertTrue(ops_res["ok"])
+            self.assertLess(ops_res["summary_bytes"], 4096)
+            self.assertEqual(ops_res["counts"]["draws"], 400)
+            self.assertEqual(ops_res["counts"]["dispatch_rays"], 1)
+            tri = triage.triage_run(new_run)
+            self.assertIsNotNone(tri["ops_summary"])
+            self.assertEqual(tri["ops_summary"]["counts"]["draws"], 400)
+
+            # 5. log_metrics --features diagnostics + epoch_mismatch_fallbacks
+            b_log_dir = root / "log_b"
+            h_log_dir = root / "log_h"
+            b_log_dir.mkdir()
+            h_log_dir.mkdir()
+            (b_log_dir / "play.log").write_text(
+                "2026-12-08T05:00:00Z 60.0 fps, 16.0 ms/frame (2.0 ms preparing: copies 0.2 ms 1 MB; 1.0 ms on the GPU; 0.1 ms copying back 0 MB), 500 draws/frame; dropped per frame: 0.0 without a host pipeline (0 being made), 0 indirect executions\n"
+                "diagnostics: scene_graph=1.10ms upload=0.40ms submit=0.50ms\n",
+                encoding="utf-8",
+            )
+            (h_log_dir / "play.log").write_text(
+                "2026-12-08T05:05:00Z 58.0 fps, 17.2 ms/frame (2.2 ms preparing: copies 0.2 ms 1 MB; 1.0 ms on the GPU; 0.1 ms copying back 0 MB), 500 draws/frame; dropped per frame: 0.0 without a host pipeline (0 being made), 0 indirect executions\n"
+                "diagnostics: scene_graph=2.30ms upload=0.45ms submit=0.55ms\n"
+                "WARN pipeline epoch mismatch -> fallback to full compile\n"
+                "WARN pipeline epoch mismatch -> fallback to full compile\n",
+                encoding="utf-8",
+            )
+            pl_cmp = log_metrics.compare_play_logs(
+                log_metrics.parse_play_log(b_log_dir),
+                log_metrics.parse_play_log(h_log_dir),
+            )
+            self.assertEqual(pl_cmp["diagnostics"]["head"]["epoch_mismatch_fallbacks"], 2)
+            self.assertEqual(pl_cmp["delta"]["epoch_mismatch_fallbacks"], 2)
+            self.assertEqual(pl_cmp["diagnostics"]["timings_delta_ms"]["scene_graph"], 1.2)
+            self.assertIn("EPOCH_MISMATCH_FALLBACK", [f["code"] for f in pl_cmp["flags"]])
+
+            # Keep numpy/PIL imported cleanly for synthetic capture helper checks
+            _ = (Image, np)
 
 
 if __name__ == "__main__":

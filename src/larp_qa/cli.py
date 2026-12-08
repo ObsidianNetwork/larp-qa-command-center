@@ -12,6 +12,7 @@ from larp_qa import (
     bisect,
     copilot,
     mcp_server,
+    ops_summary,
     pr_watch,
     presentmon,
     scrub,
@@ -45,6 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_c.add_argument("--head", type=Path, required=True)
     p_c.add_argument("--from-s", type=float, default=0.0)
     p_c.add_argument("--to-s", type=float, default=None)
+    p_c.add_argument("--stale-hours", type=float, default=2.0)
     p_c.add_argument("--markdown", action="store_true")
     p_c.add_argument("--json", action="store_true")
 
@@ -53,12 +55,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--head", required=True)
     p_ab.add_argument("--base-seal", type=Path, default=None)
     p_ab.add_argument("--head-seal", type=Path, default=None)
+    p_ab.add_argument("--commit-range", default=None)
     p_ab.add_argument("--runner", default=None)
     p_ab.add_argument("--out-dir", type=Path, default=None)
     p_ab.add_argument("--worker", default=None)
     p_ab.add_argument("--adapter", default=None)
     p_ab.add_argument("--from-s", type=float, default=0.0)
     p_ab.add_argument("--to-s", type=float, default=None)
+    p_ab.add_argument("--stale-hours", type=float, default=2.0)
     p_ab.add_argument("--json", action="store_true")
 
     p_bi = sub.add_parser("bisect", help="Binary-search ordered builds/commits using A/B verdict gating")
@@ -72,6 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bi.add_argument("--adapter", default=None)
     p_bi.add_argument("--from-s", type=float, default=0.0)
     p_bi.add_argument("--to-s", type=float, default=None)
+    p_bi.add_argument("--stale-hours", type=float, default=2.0)
+    p_bi.add_argument("--interleaved", action="store_true")
     p_bi.add_argument("--json", action="store_true")
 
     p_v = sub.add_parser("visual-gate", help="Score captured PNGs for Artifacts (A)/(B)/(C)")
@@ -148,6 +154,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_d.add_argument("--copilot-dir", type=Path, default=None)
     p_d.add_argument("--port", type=int, default=8765)
 
+    p_op = sub.add_parser("ops-summary", help="Summarize a large frame-*-ops.txt capture into compact <200 KB JSON")
+    p_op.add_argument("ops_path", type=Path)
+    p_op.add_argument("--out", type=Path, default=None)
+    p_op.add_argument("--max-bytes", type=int, default=200_000)
+    p_op.add_argument("--json", action="store_true")
+
     sub.add_parser("mcp", help="Run stdlib JSON-RPC 2.0 stdio MCP server (11 tools)")
     return ap
 
@@ -159,7 +171,13 @@ def main(argv: list[str] | None = None) -> int:
         _emit(res, as_json=args.json, summary=f"frames={res['frames']} fps={res['fps_mean']} p99={res['ft_p99_ms']}ms p999={res['ft_p999_ms']}ms max={res['ft_max_ms']}ms")
         return 0 if res["frames"] > 0 else 1
     if args.cmd == "compare":
-        res = presentmon.compare_runs(args.base, args.head, from_s=args.from_s, to_s=args.to_s)
+        res = presentmon.compare_runs(
+            args.base,
+            args.head,
+            from_s=args.from_s,
+            to_s=args.to_s,
+            stale_control_hours=args.stale_hours,
+        )
         if args.markdown:
             print(presentmon.format_compare_markdown(res, base_label=args.base.name, head_label=args.head.name), end="")
         else:
@@ -171,12 +189,14 @@ def main(argv: list[str] | None = None) -> int:
             args.head,
             base_seal=args.base_seal,
             head_seal=args.head_seal,
+            commit_range=args.commit_range,
             runner_cmd=args.runner,
             out_dir=args.out_dir,
             adapter=args.adapter,
             worker=args.worker,
             from_s=args.from_s,
             to_s=args.to_s,
+            stale_control_hours=args.stale_hours,
         )
         _emit(res, as_json=args.json, summary=f"verdict={res['verdict']['verdict']} reasons={res['verdict']['reasons']}")
         return 0 if res["ok"] and not res["verdict"]["hold"] else 1
@@ -194,6 +214,8 @@ def main(argv: list[str] | None = None) -> int:
             worker=args.worker,
             from_s=args.from_s,
             to_s=args.to_s,
+            stale_control_hours=args.stale_hours,
+            interleaved=args.interleaved,
         )
         _emit(res, as_json=args.json, summary=f"status={res['status']} first_bad={res['first_bad']} last_good={res['last_good']}")
         return 0 if res["ok"] else 1
@@ -278,6 +300,10 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
         )
         return 0
+    if args.cmd == "ops-summary":
+        res = ops_summary.summarize_ops_log(args.ops_path, out_json=args.out, max_bytes=args.max_bytes)
+        _emit(res, as_json=args.json, summary=f"ok={res['ok']} draws={res['counts']['draws']} dispatches={res['counts']['dispatches']} bytes={res['summary_bytes']}")
+        return 0 if res["ok"] else 1
     if args.cmd == "mcp":
         return mcp_server.serve_stdio()
     return 2

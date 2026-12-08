@@ -7,6 +7,7 @@ hitch stalls (>150 ms and >250 ms per minute), and CPU-busy vs GPU-busy split.
 from __future__ import annotations
 
 import csv
+from datetime import datetime
 import json
 import math
 import statistics as st
@@ -252,12 +253,46 @@ def summarize_run(
     return summary
 
 
+def _infer_run_timestamp(path: Path) -> float | None:
+    """Infer a run timestamp (POSIX seconds) from summary/seal JSON or newest CSV/log mtime."""
+    if path.is_file():
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return None
+    if not path.is_dir():
+        return None
+    for meta_name in ("batch_4scene_summary.json", "larp-seal.json", "seal.json"):
+        mp = path / meta_name
+        if mp.is_file():
+            try:
+                data = json.loads(mp.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                data = None
+            if isinstance(data, dict):
+                raw_ts = data.get("timestamp_utc") or data.get("created_utc")
+                if isinstance(raw_ts, str) and raw_ts.strip():
+                    try:
+                        return datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        pass
+    mtimes: list[float] = []
+    for pat in ("presentmon.csv", "play.log", "*/presentmon.csv", "logs/play.log"):
+        for fp in path.glob(pat):
+            try:
+                mtimes.append(fp.stat().st_mtime)
+            except OSError:
+                pass
+    return max(mtimes) if mtimes else None
+
+
 def compare_runs(
     base_path: str | Path,
     head_path: str | Path,
     *,
     from_s: float = 0.0,
     to_s: float | None = None,
+    stale_control_hours: float = 2.0,
 ) -> dict[str, Any]:
     """Compare before (`base_path`) vs after (`head_path`) PresentMon CSVs/batches and `play.log` metrics."""
     bp, hp = Path(base_path), Path(head_path)
@@ -284,6 +319,24 @@ def compare_runs(
         head_gpu_busy_ms=head.get("gpu_busy_med_ms"),
     )
 
+    warnings: list[dict[str, Any]] = []
+    b_ts = _infer_run_timestamp(bp)
+    h_ts = _infer_run_timestamp(hp)
+    age_hours: float | None = None
+    if b_ts is not None and h_ts is not None:
+        age_hours = round(abs(h_ts - b_ts) / 3600.0, 2)
+        if stale_control_hours and stale_control_hours > 0 and age_hours > stale_control_hours:
+            warnings.append({
+                "code": "CONTROL_STALE",
+                "severity": "warn",
+                "age_hours": age_hours,
+                "threshold_hours": stale_control_hours,
+                "detail": (
+                    f"Control run age differs from candidate by {age_hours:.2f}h "
+                    f"(>{stale_control_hours:.1f}h threshold); consider an interleaved A/B re-run."
+                ),
+            })
+
     return {
         "ok": base["frames"] > 0 and head["frames"] > 0,
         "window": {"from_s": from_s, "to_s": to_s},
@@ -292,6 +345,8 @@ def compare_runs(
         "delta": delta,
         "scenes": scene_comps,
         "play_log": play_log_cmp,
+        "control_age_hours": age_hours,
+        "warnings": warnings,
     }
 
 
@@ -353,6 +408,10 @@ def format_compare_markdown(comp: dict[str, Any], *, base_label: str = "Base", h
         if pl.get("flags"):
             lines.append("")
             lines.append("**Auto-Flagged Alerts:** " + "; ".join(f"`{f['code']}` ({f['detail']})" for f in pl["flags"]))
+
+    if comp.get("warnings"):
+        lines.append("")
+        lines.append("**Warnings:** " + "; ".join(f"`{w['code']}` ({w['detail']})" for w in comp["warnings"]))
 
     scenes = comp.get("scenes") or {}
     if scenes:

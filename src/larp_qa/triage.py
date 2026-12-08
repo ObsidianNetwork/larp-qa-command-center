@@ -8,7 +8,7 @@ import re
 import statistics as st
 from typing import Any
 
-from larp_qa import log_metrics
+from larp_qa import log_metrics, ops_summary
 
 DRED_BREADCRUMB_OPS: dict[int, str] = {
     0: "SETMARKER",
@@ -97,6 +97,7 @@ def triage_run(run_dir: str | Path) -> dict[str, Any]:
                 dropped_sum += int(rec["dropped"])
 
     play_log_metrics = log_metrics.parse_play_log(rdir)
+    ops_meta = ops_summary.find_ops_summary(rdir)
     ok = len(crashes) == 0 and dropped_sum == 0
     return {
         "ok": ok,
@@ -114,4 +115,5 @@ def triage_run(run_dir: str | Path) -> dict[str, Any]:
             "dropped_sum": dropped_sum,
         },
         "play_log": play_log_metrics,
+        "ops_summary": ops_meta,
     }
