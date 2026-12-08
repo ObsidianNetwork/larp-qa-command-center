@@ -35,6 +35,7 @@ class VerdictPolicy:
     prep_overlap_min_gain_ratio: float = 2.0
     max_non_prep_cpu_delta_ms: float = 1.5
     max_shared_mb_delta: float = 64.0
+    max_shared_peak_mb_delta: float = 256.0
     max_cache_misses: int = 0
     max_crashes: int = 0
     require_pose_matched: bool = True
@@ -135,12 +136,21 @@ def evaluate_ab_verdict(
 
     d_shared_med = pd.get("shared_3d_med_mb")
     d_shared_max = pd.get("shared_max_mb")
-    worst_shared = max(
-        float(d_shared_med) if d_shared_med is not None else -1e9,
-        float(d_shared_max) if d_shared_max is not None else -1e9,
-    )
-    if (d_shared_med is not None or d_shared_max is not None) and worst_shared > pol.max_shared_mb_delta:
-        reasons.append(f"shared_mb_delta={worst_shared:+.1f}MB > {pol.max_shared_mb_delta:+.1f}MB")
+    if d_shared_med is not None and float(d_shared_med) > pol.max_shared_mb_delta:
+        reasons.append(f"shared_3d_med_delta={float(d_shared_med):+.1f}MB > {pol.max_shared_mb_delta:+.1f}MB")
+    elif d_shared_max is not None and float(d_shared_max) > pol.max_shared_peak_mb_delta:
+        reasons.append(f"shared_max_delta={float(d_shared_max):+.1f}MB > {pol.max_shared_peak_mb_delta:+.1f}MB")
+    elif d_shared_med is None and d_shared_max is not None and float(d_shared_max) > pol.max_shared_mb_delta:
+        reasons.append(f"shared_max_delta={float(d_shared_max):+.1f}MB > {pol.max_shared_mb_delta:+.1f}MB")
+    elif d_shared_max is not None and float(d_shared_max) > pol.max_shared_mb_delta:
+        extra_warnings.append({
+            "code": "SHARED_PEAK_SPIKE_ONLY",
+            "severity": "warn",
+            "detail": (
+                f"transient shared_max_delta={float(d_shared_max):+.1f}MB "
+                f"(steady shared_3d_med_delta={float(d_shared_med):+.1f}MB <= {pol.max_shared_mb_delta:+.1f}MB)"
+            ),
+        })
 
     misses = hp.get("shader_cache_misses")
     if misses is not None and int(misses) > pol.max_cache_misses:

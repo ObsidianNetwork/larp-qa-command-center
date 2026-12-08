@@ -1087,7 +1087,7 @@ class TestLarpQaStandalone(unittest.TestCase):
 
             # MCP stdio JSON-RPC checks (12 tools in 8..12)
             init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.3")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.4")
             list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
             self.assertGreaterEqual(len(tool_names), 8)
@@ -1447,6 +1447,70 @@ class TestLarpQaStandalone(unittest.TestCase):
             self.assertEqual(len(dwm_warns), 1)
             self.assertEqual(dwm_warns[0]["side"], "head")
             self.assertIn("DWM_ETW_SLEEP_GAPS", presentmon.format_compare_markdown(comp_dwm))
+
+    def test_v034_m54_shared_split_and_wake_lock(self) -> None:
+        base_comp = {
+            "ok": True,
+            "base": {"fps_mean": 40.0, "ft_p50_ms": 25.0, "cpu_busy_med_ms": 10.0, "gpu_busy_med_ms": 20.0},
+            "head": {"fps_mean": 41.0, "ft_p50_ms": 24.5, "cpu_busy_med_ms": 10.0, "gpu_busy_med_ms": 19.8},
+            "delta": {"ft_p50_ms": -0.5, "cpu_busy_med_ms": 0.0, "gpu_busy_med_ms": -0.2},
+            "scenes": {},
+            "play_log": {
+                "base": {"frame_3d": {"prep_3d_med_ms": 5.0}, "pipelines": {"shader_cache_misses": 0}},
+                "head": {"frame_3d": {"prep_3d_med_ms": 5.0}, "pipelines": {"shader_cache_misses": 0}},
+                "delta": {"prep_3d_med_ms": 0.0, "shared_3d_med_mb": 4.0, "shared_max_mb": 128.0},
+                "decomposition": {"delta_non_prep_cpu_ms": 0.0},
+            },
+            "warnings": [],
+        }
+        v_peak_only = bisect.evaluate_ab_verdict(base_comp)
+        self.assertEqual(v_peak_only["verdict"], "KEEP")
+        self.assertIn("SHARED_PEAK_SPIKE_ONLY", [w["code"] for w in v_peak_only["warnings"]])
+
+        steady_bad = json.loads(json.dumps(base_comp))
+        steady_bad["play_log"]["delta"]["shared_3d_med_mb"] = 80.0
+        self.assertEqual(bisect.evaluate_ab_verdict(steady_bad)["verdict"], "HOLD")
+
+        peak_extreme = json.loads(json.dumps(base_comp))
+        peak_extreme["play_log"]["delta"]["shared_max_mb"] = 300.0
+        self.assertEqual(bisect.evaluate_ab_verdict(peak_extreme)["verdict"], "HOLD")
+
+        # Display wake lock acquires 0x80000003 on entry and resets to 0x80000000 on exit
+        exec_states: list[int] = []
+
+        def fake_set_state(flags: int) -> int:
+            exec_states.append(flags)
+            return flags
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_pose = {
+                "attached": True,
+                "offsets_verified": True,
+                "applied_seq": 999,
+                "stream_starved": 0,
+                "cam_back": [0.0, 1.0, 0.0],
+                "cam_pos": [0.0, 0.0, 5.0],
+                "dominant_cam_kind": 1,
+            }
+            batch = copilot.run_tier2_4scene_batch(
+                "wakelock-test",
+                root / "data",
+                root / "copilot",
+                scenes=[{"name": "s1", "time_of_day": "12:00", "weather": "clear"}],
+                settle_s=1.0,
+                capture_s=3.0,
+                idle_orbit_guard=False,
+                keep_awake=True,
+                read_pose_fn=lambda: fake_pose,
+                find_proc_fn=lambda _: None,
+                presentmon_exe_fn=lambda: None,
+                sleep_fn=lambda _: None,
+                set_exec_state_fn=fake_set_state,
+            )
+            self.assertTrue(batch["ok"])
+            self.assertTrue(batch["wake_lock"])
+            self.assertEqual(exec_states, [0x80000003, 0x80000000])
 
 
 if __name__ == "__main__":

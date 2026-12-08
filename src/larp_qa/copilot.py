@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
@@ -25,13 +26,41 @@ import struct
 import subprocess
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from larp_qa import log_metrics, presentmon, visual_gate
 
 _SCENE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _PW_RENDERFULLCONTENT = 0x00000002
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+_ES_DISPLAY_REQUIRED = 0x00000002
+
+
+@contextmanager
+def _display_wake_lock(
+    enabled: bool = True,
+    set_state_fn: Callable[[int], int] | None = None,
+) -> Iterator[None]:
+    """Hold a display/system wake lock across unattended GPU batches and restore on exit."""
+    if not enabled:
+        yield
+        return
+    setter = set_state_fn
+    if setter is None and os.name == "nt":
+        k32 = ctypes.windll.kernel32
+        k32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+        k32.SetThreadExecutionState.restype = wintypes.DWORD
+        setter = k32.SetThreadExecutionState
+    if setter is None:
+        yield
+        return
+    setter(_ES_CONTINUOUS | _ES_DISPLAY_REQUIRED | _ES_SYSTEM_REQUIRED)
+    try:
+        yield
+    finally:
+        setter(_ES_CONTINUOUS)
 
 
 def _utc_now() -> str:
@@ -902,6 +931,7 @@ def run_tier2_4scene_batch(
     settle_s: float = 15.0,
     capture_s: float = 15.0,
     idle_orbit_guard: bool = True,
+    keep_awake: bool = True,
     log_path: str | Path | None = None,
     commit_sha: str | None = None,
     commit_range: str | None = None,
@@ -912,6 +942,7 @@ def run_tier2_4scene_batch(
     presentmon_exe_fn: Callable[[], Path | None] = _find_presentmon_exe,
     popen_fn: Callable[..., Any] = subprocess.Popen,
     sleep_fn: Callable[[float], None] = time.sleep,
+    set_exec_state_fn: Callable[[int], int] | None = None,
 ) -> dict[str, Any]:
     """Run a deterministic Tier-2 multi-scene batch with settle tracking, PresentMon, and 2 Hz idle-orbit guard."""
     clean_prefix = scene_prefix.strip()
@@ -947,121 +978,125 @@ def run_tier2_4scene_batch(
         if progress_cb is not None:
             progress_cb(payload)
 
-    for idx, sc in enumerate(scenes):
-        sname = str(sc.get("name") or "").strip()
-        if not sname or not _SCENE_RE.match(sname):
-            raise ValueError(f"invalid scene name in batch: {sname!r}")
-        _emit({"scene_index": idx, "scene_count": len(scenes), "scene_name": sname, "phase": "applying", "pose_matched": None, "orbit_detected": False})
-        teleport = sc.get("teleport")
-        ini_res = write_bench_mod_ini(
-            data_dir,
-            teleport=teleport,
-            time_of_day=sc.get("time_of_day"),
-            freeze_time=True,
-            weather=sc.get("weather"),
-        )
-        target_seq = int(ini_res["seq"])
+    def _run_batch_loop() -> None:
+        for idx, sc in enumerate(scenes):
+            sname = str(sc.get("name") or "").strip()
+            if not sname or not _SCENE_RE.match(sname):
+                raise ValueError(f"invalid scene name in batch: {sname!r}")
+            _emit({"scene_index": idx, "scene_count": len(scenes), "scene_name": sname, "phase": "applying", "pose_matched": None, "orbit_detected": False})
+            teleport = sc.get("teleport")
+            ini_res = write_bench_mod_ini(
+                data_dir,
+                teleport=teleport,
+                time_of_day=sc.get("time_of_day"),
+                freeze_time=True,
+                weather=sc.get("weather"),
+            )
+            target_seq = int(ini_res["seq"])
 
-        applied = False
-        waited = 0.0
-        while waited <= 10.0 + 1e-9:
-            cur_p = read_pose_fn()
-            if int(cur_p.get("applied_seq") or 0) >= target_seq:
-                applied = True
-                break
-            sleep_fn(0.25)
-            waited += 0.25
+            applied = False
+            waited = 0.0
+            while waited <= 10.0 + 1e-9:
+                cur_p = read_pose_fn()
+                if int(cur_p.get("applied_seq") or 0) >= target_seq:
+                    applied = True
+                    break
+                sleep_fn(0.25)
+                waited += 0.25
 
-        _emit({"scene_index": idx, "scene_count": len(scenes), "scene_name": sname, "phase": "settling", "pose_matched": None, "orbit_detected": False})
-        slept = 0.0
-        stream_starved_max = 0
-        while slept < settle_f - 1e-9:
-            dt = min(1.0, settle_f - slept)
-            sleep_fn(dt)
-            slept += dt
-            sp = read_pose_fn()
-            stream_starved_max = max(stream_starved_max, int(sp.get("stream_starved") or 0))
-
-        ref_pose = read_pose_fn()
-        pm_csv = out_dir / f"{sname}_presentmon.csv"
-        pm_proc = None
-        pm_status = "skipped_not_found"
-        if target is not None and pm_exe is not None:
-            pm_cmd = [
-                str(pm_exe),
-                "--process_id", str(target["pid"]),
-                "--timed", str(int(math.ceil(capture_f))),
-                "--output_file", str(pm_csv),
-                "--terminate_after_timed",
-                "--no_console_stats",
-            ]
-            try:
-                pm_proc = popen_fn(pm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
-                pm_status = "started"
-            except OSError as exc:
-                pm_status = f"start_failed:{exc}"
-
-        _emit({"scene_index": idx, "scene_count": len(scenes), "scene_name": sname, "phase": "capturing", "pose_matched": True, "orbit_detected": False})
-        min_dot_back: float | None = None
-        max_pos_err_m: float | None = None
-        any_orbit = bool(ref_pose.get("dominant_cam_kind") == 2)
-        all_matched = not any_orbit
-        if idle_orbit_guard:
-            cap_slept = 0.0
-            while cap_slept < capture_f - 1e-9:
-                dt = min(0.5, capture_f - cap_slept)
+            _emit({"scene_index": idx, "scene_count": len(scenes), "scene_name": sname, "phase": "settling", "pose_matched": None, "orbit_detected": False})
+            slept = 0.0
+            stream_starved_max = 0
+            while slept < settle_f - 1e-9:
+                dt = min(1.0, settle_f - slept)
                 sleep_fn(dt)
-                cap_slept += dt
-                delta = compute_pose_delta(ref_pose, read_pose_fn())
-                if delta["dot_back"] is not None:
-                    min_dot_back = delta["dot_back"] if min_dot_back is None else min(min_dot_back, delta["dot_back"])
-                if delta["pos_err_m"] is not None:
-                    max_pos_err_m = delta["pos_err_m"] if max_pos_err_m is None else max(max_pos_err_m, delta["pos_err_m"])
-                if delta["orbit_detected"]:
-                    any_orbit = True
-                if not delta["pose_matched"]:
-                    all_matched = False
-                _emit({
-                    "scene_index": idx,
-                    "scene_count": len(scenes),
-                    "scene_name": sname,
-                    "phase": "capturing",
-                    "pose_matched": all_matched,
-                    "orbit_detected": any_orbit,
-                })
-        else:
-            sleep_fn(capture_f)
+                slept += dt
+                sp = read_pose_fn()
+                stream_starved_max = max(stream_starved_max, int(sp.get("stream_starved") or 0))
 
-        if pm_proc is not None:
-            try:
-                rc = pm_proc.wait(timeout=max(10.0, capture_f + 10.0))
-                pm_status = f"exited:{rc}"
-            except Exception:
-                pm_proc.terminate()
-                pm_status = "terminated_timeout"
+            ref_pose = read_pose_fn()
+            pm_csv = out_dir / f"{sname}_presentmon.csv"
+            pm_proc = None
+            pm_status = "skipped_not_found"
+            if target is not None and pm_exe is not None:
+                pm_cmd = [
+                    str(pm_exe),
+                    "--process_id", str(target["pid"]),
+                    "--timed", str(int(math.ceil(capture_f))),
+                    "--output_file", str(pm_csv),
+                    "--terminate_after_timed",
+                    "--no_console_stats",
+                ]
+                try:
+                    pm_proc = popen_fn(pm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+                    pm_status = "started"
+                except OSError as exc:
+                    pm_status = f"start_failed:{exc}"
 
-        pm_stats: dict[str, Any] = {"present": False, "frames": 0}
-        if pm_csv.is_file():
-            rows = presentmon.load_presentmon_csv(pm_csv)
-            pm_stats = {"present": True, **presentmon.summarize_rows(rows)}
+            _emit({"scene_index": idx, "scene_count": len(scenes), "scene_name": sname, "phase": "capturing", "pose_matched": True, "orbit_detected": False})
+            min_dot_back: float | None = None
+            max_pos_err_m: float | None = None
+            any_orbit = bool(ref_pose.get("dominant_cam_kind") == 2)
+            all_matched = not any_orbit
+            if idle_orbit_guard:
+                cap_slept = 0.0
+                while cap_slept < capture_f - 1e-9:
+                    dt = min(0.5, capture_f - cap_slept)
+                    sleep_fn(dt)
+                    cap_slept += dt
+                    delta = compute_pose_delta(ref_pose, read_pose_fn())
+                    if delta["dot_back"] is not None:
+                        min_dot_back = delta["dot_back"] if min_dot_back is None else min(min_dot_back, delta["dot_back"])
+                    if delta["pos_err_m"] is not None:
+                        max_pos_err_m = delta["pos_err_m"] if max_pos_err_m is None else max(max_pos_err_m, delta["pos_err_m"])
+                    if delta["orbit_detected"]:
+                        any_orbit = True
+                    if not delta["pose_matched"]:
+                        all_matched = False
+                    _emit({
+                        "scene_index": idx,
+                        "scene_count": len(scenes),
+                        "scene_name": sname,
+                        "phase": "capturing",
+                        "pose_matched": all_matched,
+                        "orbit_detected": any_orbit,
+                    })
+            else:
+                sleep_fn(capture_f)
 
-        scene_results.append({
-            "scene": sname,
-            "time_of_day": sc.get("time_of_day"),
-            "weather": sc.get("weather"),
-            "ini_seq": target_seq,
-            "applied": applied,
-            "settle_s": settle_f,
-            "capture_s": capture_f,
-            "stream_settled": stream_starved_max == 0,
-            "min_dot_back": min_dot_back,
-            "max_pos_err_m": max_pos_err_m,
-            "orbit_detected": any_orbit,
-            "pose_matched": all_matched,
-            "presentmon_status": pm_status,
-            "presentmon_csv": pm_csv.name if pm_csv.is_file() else None,
-            "presentmon": pm_stats,
-        })
+            if pm_proc is not None:
+                try:
+                    rc = pm_proc.wait(timeout=max(10.0, capture_f + 10.0))
+                    pm_status = f"exited:{rc}"
+                except Exception:
+                    pm_proc.terminate()
+                    pm_status = "terminated_timeout"
+
+            pm_stats: dict[str, Any] = {"present": False, "frames": 0}
+            if pm_csv.is_file():
+                rows = presentmon.load_presentmon_csv(pm_csv)
+                pm_stats = {"present": True, **presentmon.summarize_rows(rows)}
+
+            scene_results.append({
+                "scene": sname,
+                "time_of_day": sc.get("time_of_day"),
+                "weather": sc.get("weather"),
+                "ini_seq": target_seq,
+                "applied": applied,
+                "settle_s": settle_f,
+                "capture_s": capture_f,
+                "stream_settled": stream_starved_max == 0,
+                "min_dot_back": min_dot_back,
+                "max_pos_err_m": max_pos_err_m,
+                "orbit_detected": any_orbit,
+                "pose_matched": all_matched,
+                "presentmon_status": pm_status,
+                "presentmon_csv": pm_csv.name if pm_csv.is_file() else None,
+                "presentmon": pm_stats,
+            })
+
+    with _display_wake_lock(keep_awake, set_exec_state_fn):
+        _run_batch_loop()
 
     play_log_info = log_metrics.parse_play_log(Path(log_path) if log_path else out_dir)
     if play_log_info.get("present"):
@@ -1080,6 +1115,7 @@ def run_tier2_4scene_batch(
         "settle_s": settle_f,
         "capture_s": capture_f,
         "idle_orbit_guard": bool(idle_orbit_guard),
+        "wake_lock": bool(keep_awake),
         "provenance": {
             "commit_sha": commit_sha,
             "commit_range": commit_range,
