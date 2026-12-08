@@ -1087,7 +1087,7 @@ class TestLarpQaStandalone(unittest.TestCase):
 
             # MCP stdio JSON-RPC checks (12 tools in 8..12)
             init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.4")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.5")
             list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
             self.assertGreaterEqual(len(tool_names), 8)
@@ -1529,6 +1529,173 @@ class TestLarpQaStandalone(unittest.TestCase):
             self.assertIn("creationflags", copilot._SUBPROC_WIN_KWARGS)
         else:
             self.assertEqual(copilot._SUBPROC_WIN_KWARGS, {})
+
+    def test_mangohud_csv_ingestion_and_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Standard MangoHud CSV with 2-line metadata header + nanosecond elapsed
+            mh_dir = root / "mh_meta_run"
+            mh_dir.mkdir()
+            mh_file = mh_dir / "game_2026-12-08_21-00-00.csv"
+            mh_summary = mh_dir / "game_2026-12-08_21-00-00_summary.csv"
+            mh_summary.write_text("0.1% low,1% low,avg,max,min\n20,30,50,60,10\n", encoding="utf-8")
+
+            lines = [
+                "os,cpu,gpu,ram,kernel,driver,cpuscheduler",
+                'CachyOS Linux,"AMD Ryzen 7 7800X3D, 8-Core",NVIDIA GeForce RTX 3080,32853864,6.12.1,NVIDIA 620.85.02,scx_lavd',
+                "fps,frametime,cpu_load,gpu_load,cpu_temp,gpu_temp,elapsed",
+            ]
+            elapsed_ns = 0
+            for i in range(60):
+                ft = 200.0 if i == 30 else 20.0
+                elapsed_ns += int(ft * 1_000_000)
+                lines.append(f"{1000.0 / ft:.2f},{ft:.2f},35.0,92.0,61,67,{elapsed_ns}")
+            mh_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            self.assertTrue(presentmon.is_mangohud_csv(mh_file))
+            meta = presentmon.parse_mangohud_metadata(mh_file)
+            self.assertEqual(meta["os"], "CachyOS Linux")
+            self.assertEqual(meta["cpu"], "AMD Ryzen 7 7800X3D, 8-Core")
+            self.assertEqual(meta["cpuscheduler"], "scx_lavd")
+
+            # Auto-discovery skips *_summary.csv and finds game_*.csv
+            self.assertEqual(presentmon.find_presentmon_csv(mh_dir), mh_file)
+
+            rows = presentmon.load_presentmon_csv(mh_dir)
+            self.assertEqual(len(rows), 60)
+            self.assertEqual(rows[0]["s"], 0.0)
+            self.assertAlmostEqual(float(rows[-1]["s"]), 1.36, places=2)
+            self.assertIsNone(rows[0]["cpu"])
+            self.assertIsNone(rows[0]["gpu"])
+
+            summary = presentmon.summarize_run(mh_dir)
+            self.assertEqual(summary["frames"], 60)
+            self.assertEqual(summary["stalls_150ms"], 1)
+            self.assertEqual(summary["stalls_250ms"], 0)
+            self.assertIsNone(summary["cpu_busy_med_ms"])
+            self.assertIsNone(summary["gpu_busy_med_ms"])
+            self.assertIsNone(summary["gpu_bound_pct"])
+            self.assertAlmostEqual(float(summary["ft_p50_ms"]), 20.0, places=2)
+            self.assertAlmostEqual(float(summary["ft_max_ms"]), 200.0, places=2)
+
+            # 2. MangoHud CSV WITHOUT 2-line metadata block (no elapsed -> cumulative frametime s)
+            mh_nometa_dir = root / "mh_nometa_run"
+            mh_nometa_dir.mkdir()
+            mh_nometa = mh_nometa_dir / "mangohud.csv"
+            nometa_lines = ["fps,frametime,cpu_load,gpu_load"]
+            for _ in range(100):
+                nometa_lines.append("100.0,10.0,22.0,78.0")
+            mh_nometa.write_text("\n".join(nometa_lines) + "\n", encoding="utf-8")
+
+            self.assertTrue(presentmon.is_mangohud_csv(mh_nometa))
+            self.assertEqual(presentmon.parse_mangohud_metadata(mh_nometa), {})
+            win_sum = presentmon.summarize_run(mh_nometa_dir, from_s=0.5)
+            self.assertEqual(win_sum["frames"], 50)
+            self.assertAlmostEqual(float(win_sum["fps_mean"]), 100.0, places=2)
+
+            # 3. Edge cases: BOM, v1 prefix, whitespace, invalid/zero/NaN rows, truncated row, fps-only
+            edge_csv = root / "edge_mangohud.csv"
+            edge_csv.write_text(
+                "\ufeffv1\n"
+                "os,cpu,gpu,ram,kernel,driver,cpuscheduler\n"
+                "Linux,CPU,GPU,16000,6.12,Mesa,eevdf\n"
+                "\n"
+                " fps , frametime , cpu_load , gpu_load \n"
+                "0,0,0,0\n"
+                "60.0,16.67,30.0,80.0\n"
+                "bad,nan,10,20\n"
+                "inf,inf,10,20\n"
+                "40.0,25.0\n"
+                "50.0,-5.0,10,10\n",
+                encoding="utf-8",
+            )
+            edge_rows = presentmon.load_presentmon_csv(edge_csv)
+            self.assertEqual(len(edge_rows), 2)
+            self.assertAlmostEqual(float(edge_rows[0]["ft"]), 16.67, places=2)
+            self.assertAlmostEqual(float(edge_rows[1]["ft"]), 25.0, places=2)
+
+            fps_only = root / "fps_only.csv"
+            fps_only.write_text("fps,cpu_load,gpu_load\n50.0,20,70\n0,10,10\n25.0,30,80\n", encoding="utf-8")
+            self.assertTrue(presentmon.is_mangohud_csv(fps_only))
+            fps_rows = presentmon.load_presentmon_csv(fps_only)
+            self.assertEqual(len(fps_rows), 2)
+            self.assertAlmostEqual(float(fps_rows[0]["ft"]), 20.0, places=2)
+            self.assertAlmostEqual(float(fps_rows[1]["ft"]), 40.0, places=2)
+
+            empty_mh = root / "empty_mh.csv"
+            empty_mh.write_text(
+                "os,cpu,gpu,ram,kernel,driver,cpuscheduler\n"
+                "Linux,CPU,GPU,16000,6.12,NVIDIA,eevdf\n"
+                "fps,frametime,cpu_load,gpu_load\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(presentmon.load_presentmon_csv(empty_mh), [])
+            self.assertEqual(presentmon.summarize_run(empty_mh)["frames"], 0)
+
+            generic_csv_dir = root / "generic_only"
+            generic_csv_dir.mkdir()
+            generic_csv = generic_csv_dir / "notes.csv"
+            generic_csv.write_text("col_a,col_b,col_c\n1,2,3\n", encoding="utf-8")
+            self.assertFalse(presentmon.is_mangohud_csv(generic_csv))
+            with self.assertRaises(FileNotFoundError):
+                presentmon.find_presentmon_csv(generic_csv_dir)
+
+            # 4. Multi-scene *_mangohud.csv discovery & compare_runs + CLI + mixed PresentMon/MangoHud non-regression
+            mh_batch = root / "mh_batch"
+            mh_batch.mkdir()
+            for sname, ft_val in (("sunlit-noon", 20.0), ("night-shoreline", 25.0)):
+                (mh_batch / f"{sname}_mangohud.csv").write_text(
+                    "fps,frametime,cpu_load,gpu_load\n" + "\n".join(f"{1000.0/ft_val:.1f},{ft_val:.2f},30,80" for _ in range(20)) + "\n",
+                    encoding="utf-8",
+                )
+            batch_sum = presentmon.summarize_run(mh_batch)
+            self.assertEqual(batch_sum["scene_count"], 2)
+            self.assertEqual(set(batch_sum["scenes"].keys()), {"sunlit-noon", "night-shoreline"})
+
+            # MangoHud vs MangoHud comparison + verdict
+            comp_mh = presentmon.compare_runs(mh_dir, mh_nometa_dir)
+            self.assertTrue(comp_mh["ok"])
+            self.assertGreater(comp_mh["delta"]["fps_mean"], 40.0)
+            self.assertIsNone(comp_mh["delta"]["cpu_busy_med_ms"])
+            v_mh = bisect.evaluate_ab_verdict(comp_mh)
+            self.assertEqual(v_mh["verdict"], "KEEP")
+            md_mh = presentmon.format_compare_markdown(comp_mh, base_label="BaseMH", head_label="HeadMH")
+            self.assertIn("BaseMH", md_mh)
+            self.assertIn("CPUBusy med | n/a | n/a | n/a", md_mh)
+
+            # PresentMon non-regression & mixed PresentMon vs MangoHud comparison
+            pm_dir = root / "pm_run"
+            pm_dir.mkdir()
+            pm_csv = pm_dir / "presentmon.csv"
+            pm_lines = ["TimeInSeconds,MsBetweenPresents,MsCPUBusy,MsGPUBusy"]
+            for i in range(40):
+                pm_lines.append(f"{i * 0.025:.3f},25.0,8.0,21.0")
+            pm_csv.write_text("\n".join(pm_lines) + "\n", encoding="utf-8")
+            self.assertFalse(presentmon.is_mangohud_csv(pm_csv))
+            pm_sum = presentmon.summarize_run(pm_dir)
+            self.assertEqual(pm_sum["cpu_busy_med_ms"], 8.0)
+            self.assertEqual(pm_sum["gpu_busy_med_ms"], 21.0)
+            mixed = presentmon.compare_runs(pm_dir, mh_nometa_dir)
+            self.assertTrue(mixed["ok"])
+            self.assertEqual(bisect.evaluate_ab_verdict(mixed)["verdict"], "KEEP")
+
+            # CLI bench & compare on MangoHud directory
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["bench", str(mh_dir), "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["frames"], 60)
+
+            # Microsecond (1e6) MangoHud elapsed scaling -> exact seconds windowing
+            mh_us_csv = root / "us_mangohud.csv"
+            us_lines = ["fps,frametime,elapsed"]
+            for i in range(40):
+                us_lines.append(f"50.0,20.0,{i * 20_000}")
+            mh_us_csv.write_text("\n".join(us_lines) + "\n", encoding="utf-8")
+            us_rows = presentmon.load_presentmon_csv(mh_us_csv)
+            self.assertAlmostEqual(float(us_rows[-1]["s"]), 0.78, places=2)
+            self.assertEqual(presentmon.summarize_run(mh_us_csv, from_s=0.4)["frames"], 20)
 
 
 if __name__ == "__main__":

@@ -68,6 +68,7 @@ def _dir_sig(d: Path) -> int:
         for name in (
             "larp-seal.json",
             "presentmon.csv",
+            "mangohud.csv",
             "telemetry.jsonl",
             "play.log",
             "copilot_summary.json",
@@ -77,6 +78,8 @@ def _dir_sig(d: Path) -> int:
     ]
     if d.is_dir():
         files.extend(sorted(d.glob("*_presentmon.csv")))
+        files.extend(sorted(d.glob("*mangohud*.csv")))
+        files.extend(sorted(d.glob("*.csv")))
         files.extend(sorted(d.glob("passes-*/pass_manifest.json")))
         files.extend(sorted(d.glob("frame-*.png")))
     for p in files:
