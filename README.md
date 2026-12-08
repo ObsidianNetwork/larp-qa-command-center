@@ -1,6 +1,6 @@
-# larp-qa-command-center
+# larp-qa-command-center (`v0.3.0`)
 
-Title-agnostic QA CLI, PresentMon 2.x before/after frame-pacing comparator, visual regression gate, log/DRED triager, Co-Pilot capture & fixture manager, intermediate framebuffer pass viewer, and localhost 5-tab dashboard designed for `larpcity/larp` PR verification (`AGENTS.md` / `CONTRIBUTING.md`).
+Title-agnostic QA CLI, PresentMon 2.x before/after comparator, `play.log` CPU/memory telemetry parser (`prep` vs `non_prep_cpu_ms` & shared/VRAM creep), isolated `ab-compare` / `bisect` runner with `KEEP`/`HOLD` verdicts, 4x nearest-neighbor zoomed visual diff & outside-git PR evidence packager, upstream GitHub `pr-watch`, 11-tool pure-stdlib MCP server, and a 5-tab Obsidian Mission Control localhost dashboard designed for `larpcity/larp` PR verification.
 
 ## 1-Click Localhost Dashboard
 
@@ -8,33 +8,54 @@ Title-agnostic QA CLI, PresentMon 2.x before/after frame-pacing comparator, visu
 # Uses portable relative defaults (.\qa-data\{builds,fixtures,copilot}), or override via env/flags:
 .\start-dashboard.ps1
 # Or with explicit directories / LARP_QA_* environment variables:
-.\start-dashboard.ps1 -BuildsDir <builds-dir> -FixturesDir <fixtures-dir> -CopilotDir <copilot-dir> -Port 8765
-# Env overrides: LARP_QA_BUILDS_DIR, LARP_QA_FIXTURES_DIR, LARP_QA_COPILOT_DIR
+.\start-dashboard.ps1 -BuildsDir <builds-dir> -RunsDir <runs-dir> -FixturesDir <fixtures-dir> -CopilotDir <copilot-dir> -Port 8765
+# Env overrides: LARP_QA_BUILDS_DIR, LARP_QA_RUNS_DIR, LARP_QA_FIXTURES_DIR, LARP_QA_COPILOT_DIR
 # Opens on http://127.0.0.1:8765 (strict loopback-only; Host + same-origin POST + path-containment guards)
 ```
 
-### 5 Dashboard Tabs (`v0.2.1`)
-1. **Builds & Seals** — Discovers sealed `larp-seal.json` builds, SHA-256 verification, `mimalloc` policy, and `shader-replace` counts (mtime-cached).
-2. **Before / After Bench** — Interactive `GET /api/compare` baseline-vs-head PresentMon diff table, copy-paste Markdown PR table, `p50`/`p90`/`p99`/`p999`/`ft_max` badges, and mtime-cached `/api/runs` supporting external `--runs-dir` (`LARP_QA_RUNS_DIR`).
-3. **Visual Gate** — Numeric-sorted, boot-black-filtered Artifact `(A)`/`(B)`/`(C)` scores with live thumbnail gallery and `10x` brightness-stretch toggle.
-4. **Live Co-Pilot** — One-click non-intrusive 15s capture (`--stretch 1|5|10`, `--beep`), preset env helper (`LARP_RR=1`, `LARP_ANISO_16`, toggles-off), Waypoint JSON bookmarks (`/api/copilot/waypoints`), allowlisted `live_ctrl.ini` writer (`/api/copilot/live-ctrl`), `<100 ms` `passes_now` trigger (`/api/copilot/passes-now`), and SHA-256 verified fixture manager.
+### 5 Dashboard Tabs (`v0.3.0`)
+1. **Builds & PR Watch** — Sealed `larp-seal.json` verifier (`SHA-256`, `mimalloc` policy, `shader-replace` count) plus cached/live upstream GitHub PR & issue review watcher (`larpcity/larp`) and worker/adapter topology panel.
+2. **Before / After Bench** — Interactive `GET /api/compare` baseline-vs-head PresentMon + `play.log` comparator (`p50`/`p90`/`p99`/`p999`/`ft_max`, `prep_3d_med_ms`, `non_prep_cpu_ms`, `gpu_wait_3d_med_ms`, steady/peak/creep `shared` & `card` MB, `KEEP`/`HOLD` verdict chips, SVG bar delta chart, and copy-paste Markdown PR table).
+3. **Visual Gate & Diff** — Numeric-sorted, boot-black-filtered Artifact `(A)`/`(B)`/`(C)` scores, thumbnail gallery with `10x` stretch toggle, and 4x nearest-neighbor zoomed side-by-side crop + `4x |delta|` heatmap + SSIM/PSNR diff viewer (`POST /api/visual-diff`).
+4. **Live Co-Pilot** — Non-intrusive live capture (`--stretch 1|5|10`, `--beep`), `BenchCtrlV2` pose/readiness flags (`offsets_verified`, `camera_settled`, `streaming_idle`), Waypoint JSON bookmarks (`/api/copilot/waypoints` & `/api/copilot/warp`), allowlisted `live_ctrl.ini` writer, `<100 ms` `passes_now` trigger, and SHA-256 verified fixture manager.
 5. **Pass Inspector** — Side-by-side raw vs intermediate buffer viewer (`PRB1`/`.raw`/`.png`: `raw`, `tonemap`, `heatmap`, `depth`, `mv`, `r11g11b10` `DXGI_FORMAT_R11G11B10_FLOAT` HDR) with a `1x`–`10x` stretch slider and shader-hash pass metadata table.
 
-## Dashboard Screenshots
+Includes a 6-card telemetry KPI bar, a top Needs-Attention banner for actionable PR reviews/replies, and a `Ctrl+K` quick-jump filter palette.
 
-*Rendered from synthetic clean-room test patterns and `PRB1` buffers (zero title frames):*
+## Dashboard & Tooling Screenshots
+
+*Rendered strictly from synthetic clean-room test patterns, synthetic metrics, and synthetic `PRB1` buffers (zero real title frames):*
 
 ![Before / After Bench Comparison](docs/screenshots/compare-ab.png)
+![Visual Diff 4x Nearest-Neighbor Crop & SSIM Heatmap](docs/screenshots/visual-diff-4x.png)
 ![Pass Inspector — HDR R11G11B10 Tonemap](docs/screenshots/pass-inspector-hdr.png)
 ![Pass Inspector — Motion Vectors](docs/screenshots/pass-inspector-mv.png)
 
 ## CLI Quickstart
 
 ```powershell
-# PresentMon 2.x before/after frame-time p99/p999 & hitch comparison (Markdown PR table)
+# PresentMon 2.x + play.log before/after comparison (Markdown PR table)
 python -B -m larp_qa.cli compare --base <base-run-dir> --head <head-run-dir> --from-s 60 --markdown
 
-# Non-intrusive Co-Pilot capture on a running larp.exe (never kills/restarts or steals focus)
+# Paired A/B runner with KEEP/HOLD regression gate (frame-time, non_prep_cpu, memory creep)
+python -B -m larp_qa.cli ab-compare --base <base-run-dir> --head <head-run-dir> --json
+
+# Binary-search commit bisection over pre-captured runs or pluggable --runner command
+python -B -m larp_qa.cli bisect --baseline <base-run-dir> --commits c1,c2,c3,c4 --runs-map runs.json --json
+
+# 4x nearest-neighbor zoomed side-by-side diff + heatmap + SSIM/PSNR
+python -B -m larp_qa.cli visual-diff --base <base.png> --head <head.png> --out <diff-4x.png> --zoom 4 --json
+
+# Outside-git PR evidence bundle (PR_EVIDENCE.md + 4x NN crops; refuses inside any .git worktree)
+python -B -m larp_qa.cli pr-package --base <base-run-dir> --head <head-run-dir> --out-dir <outside-git-dir> --json
+
+# Upstream GitHub PR/issue reviewer reply & approval watcher (cached offline or live via gh CLI)
+python -B -m larp_qa.cli pr-watch --repo larpcity/larp --json
+
+# Play log DRED / crash / preparing / non-prep CPU / shared+VRAM creep triage
+python -B -m larp_qa.cli triage <run-dir> --json
+
+# Non-intrusive Co-Pilot capture on a running process (never kills/restarts or steals focus)
 python -B -m larp_qa.cli copilot-capture --scene night-shoreline --seconds 15 --frames 5 --stretch 10 --beep --out-dir <out-dir> --json
 
 # Read-only save-slot fixture snapshot & SHA-256 integrity verification
@@ -44,15 +65,31 @@ python -B -m larp_qa.cli fixture-list --fixtures-root <fixtures-dir> --json
 # Automated visual regression gate (numeric sort, dark-frame skip, (A)/(B)/(C) scorers)
 python -B -m larp_qa.cli visual-gate <run-dir> --max-images 5 --json
 
-# Play log DRED / crash / telemetry triage
-python -B -m larp_qa.cli triage <run-dir> --json
-
-# Sealed build verification with configurable mimalloc policy (forbid|allow|require)
+# Sealed build verification & pre-publish clean-room scrub check
 python -B -m larp_qa.cli seal-check <seal-dir> --mimalloc-policy allow --json
-
-# Pre-publish clean-room scrub check (0 forbidden binaries, paths, secrets, or title artifacts)
 python -B -m larp_qa.cli scrub-check . --json
 ```
+
+## Generic MCP Server (11 Stdio Tools)
+
+Start the pure-stdlib JSON-RPC 2.0 MCP server (`protocolVersion: "2024-11-05"`):
+
+```powershell
+python -B -m larp_qa.cli mcp
+```
+
+Exposed tools:
+- `larp_qa_health`
+- `larp_qa_seal_check`
+- `larp_qa_scrub_check`
+- `larp_qa_triage_run`
+- `larp_qa_compare_runs`
+- `larp_qa_bisect`
+- `larp_qa_visual_gate`
+- `larp_qa_visual_diff`
+- `larp_qa_inspect_passes`
+- `larp_qa_pr_watch`
+- `larp_qa_copilot_control`
 
 ## License
 

@@ -27,7 +27,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from larp_qa import presentmon, visual_gate
+from larp_qa import log_metrics, presentmon, visual_gate
 
 _SCENE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -535,6 +535,8 @@ BENCH_CTRL_SIZE = 4096
 _BENCH_V2_FMT = "<IIIIIIQIIQ4f4f4f4f4fQQIIII4ffI"
 _BENCH_V2_SIZE = struct.calcsize(_BENCH_V2_FMT)  # 0xB8 (184 bytes)
 _FLAG_OFFSETS_VERIFIED = 1 << 6
+_FLAG_CAMERA_SETTLED = 1 << 7
+_FLAG_STREAMING_IDLE = 1 << 8
 _TIME_HHMM_RE = re.compile(r"^(\d{2}):(\d{2})$")
 _WEATHER_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _SEQ_LINE_RE = re.compile(r"^\s*seq\s*=\s*(\d+)\s*$", re.IGNORECASE)
@@ -580,6 +582,8 @@ def parse_bench_ctrl_v2(raw: bytes) -> dict[str, Any]:
         "heartbeat": int(heartbeat),
         "status_flags": int(status_flags),
         "offsets_verified": bool(status_flags & _FLAG_OFFSETS_VERIFIED),
+        "camera_settled": bool(status_flags & _FLAG_CAMERA_SETTLED),
+        "streaming_idle": bool(status_flags & _FLAG_STREAMING_IDLE),
         "ini_seq": int(ini_seq),
         "applied_seq": int(applied_seq),
         "main_base": int(main_base),
@@ -751,6 +755,37 @@ def delete_waypoint(name: str, copilot_root: str | Path) -> dict[str, Any]:
     return {"ok": True, "name": clean, "deleted": existed}
 
 
+def warp_to_waypoint(
+    name: str,
+    copilot_root: str | Path,
+    data_dir: str | Path,
+    *,
+    time_of_day: str | None = None,
+    freeze_time: bool | None = None,
+    weather: str | None = None,
+) -> dict[str, Any]:
+    """Load a saved waypoint JSON and write a validated `bench_mod.ini` teleport directive."""
+    clean = name.strip()
+    if not clean or not _SCENE_RE.match(clean):
+        raise ValueError(f"invalid waypoint name: {name!r}")
+    wroot = (Path(copilot_root).resolve() / "waypoints").resolve()
+    target = (wroot / f"{clean}.json").resolve()
+    if not target.is_relative_to(wroot) or target.parent != wroot or not target.is_file():
+        raise FileNotFoundError(f"waypoint not found: {clean!r}")
+    wp = json.loads(target.read_text(encoding="utf-8"))
+    pos = wp.get("cam_pos") or [0.0, 0.0, 0.0]
+    yaw = float(wp.get("yaw_deg") or 0.0)
+    tod = time_of_day if time_of_day is not None else wp.get("time_of_day")
+    ini_res = write_bench_mod_ini(
+        data_dir,
+        teleport=[float(pos[0]), float(pos[1]), float(pos[2]), yaw],
+        time_of_day=tod,
+        freeze_time=freeze_time,
+        weather=weather,
+    )
+    return {"ok": True, "waypoint": clean, "bench_mod": ini_res}
+
+
 DEFAULT_4_SCENES: tuple[dict[str, str], ...] = (
     {"name": "sunlit-noon", "time_of_day": "12:00", "weather": "clear"},
     {"name": "golden-dusk", "time_of_day": "18:30", "weather": "overcast"},
@@ -847,6 +882,7 @@ def run_tier2_4scene_batch(
     settle_s: float = 15.0,
     capture_s: float = 15.0,
     idle_orbit_guard: bool = True,
+    log_path: str | Path | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     read_pose_fn: Callable[[], dict[str, Any]] = read_bench_pose,
     find_proc_fn: Callable[[int | None], dict[str, Any] | None] = find_running_larp,
@@ -893,8 +929,10 @@ def run_tier2_4scene_batch(
         if not sname or not _SCENE_RE.match(sname):
             raise ValueError(f"invalid scene name in batch: {sname!r}")
         _emit({"scene_index": idx, "scene_count": len(scenes), "scene_name": sname, "phase": "applying", "pose_matched": None, "orbit_detected": False})
+        teleport = sc.get("teleport")
         ini_res = write_bench_mod_ini(
             data_dir,
+            teleport=teleport,
             time_of_day=sc.get("time_of_day"),
             freeze_time=True,
             weather=sc.get("weather"),
@@ -1002,6 +1040,15 @@ def run_tier2_4scene_batch(
             "presentmon": pm_stats,
         })
 
+    play_log_info = log_metrics.parse_play_log(Path(log_path) if log_path else out_dir)
+    if play_log_info.get("present"):
+        prep_3d = (play_log_info.get("frame_3d") or {}).get("prep_3d_med_ms")
+        for sres in scene_results:
+            pm = sres.get("presentmon") or {}
+            cpu_b = pm.get("cpu_busy_med_ms")
+            if cpu_b is not None and prep_3d is not None:
+                pm["non_prep_cpu_ms"] = round(float(cpu_b) - float(prep_3d), 2)
+
     summary = {
         "ok": True,
         "schema": 1,
@@ -1013,6 +1060,7 @@ def run_tier2_4scene_batch(
         "scene_count": len(scene_results),
         "all_pose_matched": all(s["pose_matched"] for s in scene_results),
         "any_orbit_detected": any(s["orbit_detected"] for s in scene_results),
+        "play_log": play_log_info,
         "scenes": scene_results,
     }
     sum_path = out_dir / "batch_4scene_summary.json"

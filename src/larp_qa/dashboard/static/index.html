@@ -3,113 +3,257 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>LARP QA Command Center</title>
+  <meta name="color-scheme" content="dark" />
+  <title>LARP QA Command Center · Mission Control</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <header>
-    <h1>LARP QA Command Center</h1>
-    <span id="status-pill" class="pill">127.0.0.1 localhost</span>
-  </header>
-  <nav class="tabs" role="tablist">
-    <button class="tab active" data-tab="builds">Builds &amp; Seals</button>
-    <button class="tab" data-tab="bench">Before / After Bench</button>
-    <button class="tab" data-tab="visual">Visual Gate</button>
-    <button class="tab" data-tab="copilot">Live Co-Pilot</button>
-    <button class="tab" data-tab="passes">Pass Inspector</button>
-  </nav>
-  <main>
-    <section id="tab-builds" class="panel active"><pre id="builds-out">Loading builds...</pre></section>
-    <section id="tab-bench" class="panel">
-      <div class="bar">
-        <label>Baseline: <select id="cmp-base"></select></label>
-        <label>Head: <select id="cmp-head"></select></label>
-        <button id="cmp-btn">Compare Runs</button>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+            <circle cx="12" cy="12" r="3.2"></circle>
+          </svg>
+          <div>
+            <div class="brand-title">LARP QA Command Center <span id="app-ver" class="badge badge-sky">v0.3.0</span></div>
+            <div class="brand-sub">127.0.0.1 Localhost · Clean-Room Verification &amp; Telemetry</div>
+          </div>
+        </div>
+        <nav class="tabs" role="tablist" aria-label="QA Views">
+          <button class="tab active" data-tab="builds" role="tab"><span class="tab-num">1</span> Builds &amp; PR Watch</button>
+          <button class="tab" data-tab="bench" role="tab"><span class="tab-num">2</span> Before / After Bench</button>
+          <button class="tab" data-tab="visual" role="tab"><span class="tab-num">3</span> Visual Gate &amp; Diff</button>
+          <button class="tab" data-tab="copilot" role="tab"><span class="tab-num">4</span> Live Co-Pilot</button>
+          <button class="tab" data-tab="passes" role="tab"><span class="tab-num">5</span> Pass Inspector</button>
+        </nav>
       </div>
-      <div id="p99-badges" class="bar"></div>
-      <div id="cmp-table"></div>
-      <pre id="cmp-md">Select Baseline and Head runs, then click Compare Runs.</pre>
-      <pre id="runs-out">Loading runs...</pre>
+      <div class="topbar-right">
+        <button id="cmd-palette-trigger" class="cmd-trigger" type="button" title="Quick Filter &amp; Jump (Ctrl+K)">
+          <span>Jump / Filter</span><kbd>Ctrl+K</kbd>
+        </button>
+        <button id="refresh-all-btn" class="btn btn-ghost" type="button">Refresh</button>
+        <span id="status-pill" class="badge badge-ok">127.0.0.1 localhost</span>
+      </div>
+    </header>
+
+    <section class="kpi-bar" aria-label="Key Telemetry Indicators">
+      <div class="kpi-card">
+        <div class="kpi-label">Sealed Builds</div>
+        <div class="kpi-value" id="kpi-builds-val">--</div>
+        <div class="kpi-sub" id="kpi-builds-sub">Checking seals...</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Indexed Runs</div>
+        <div class="kpi-value" id="kpi-runs-val">--</div>
+        <div class="kpi-sub" id="kpi-runs-sub">Loading runs...</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Compare Verdict</div>
+        <div class="kpi-value" id="kpi-cmp-val">--</div>
+        <div class="kpi-sub" id="kpi-cmp-sub">Select Base &amp; Head</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Prep / Non-Prep / Shared</div>
+        <div class="kpi-value" id="kpi-mem-val">--</div>
+        <div class="kpi-sub" id="kpi-mem-sub">Waiting for play.log</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Upstream PR Watch</div>
+        <div class="kpi-value" id="kpi-pr-val">--</div>
+        <div class="kpi-sub" id="kpi-pr-sub">Cached state</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Co-Pilot / Pose</div>
+        <div class="kpi-value" id="kpi-pose-val">--</div>
+        <div class="kpi-sub" id="kpi-pose-sub">BenchCtrlV2 detached</div>
+      </div>
     </section>
-    <section id="tab-visual" class="panel">
-      <div class="bar">
-        <label>Run: <select id="vis-run"></select></label>
-        <button id="vis-run-btn">Score Visual Gate</button>
-        <label><input type="checkbox" id="visual-stretch10x" /> 10x Brightness Stretch</label>
+
+    <section id="attention-banner" class="attention-section" aria-label="Needs Attention">
+      <div class="attention-head">
+        <span class="section-eyebrow">Needs Attention</span>
+        <span id="attention-summary" class="muted">evaluating...</span>
       </div>
-      <div id="vis-thumbs" class="thumbs"></div>
-      <pre id="visual-out">Select a run and click Score Visual Gate.</pre>
+      <ul id="attention-list" class="attention-list"></ul>
     </section>
-    <section id="tab-copilot" class="panel">
-      <div class="bar">
-        <input id="cp-scene" placeholder="scene-name (e.g. night-shoreline)" value="night-shoreline" />
-        <select id="cp-stretch"><option value="1">1x</option><option value="5">5x</option><option value="10" selected>10x</option></select>
-        <label><input type="checkbox" id="cp-beep" checked /> Beep</label>
-        <button id="cp-capture-btn">Capture 15s</button>
-        <button id="cp-passes-btn">Trigger passes_now</button>
-        <span id="cp-countdown" class="pill">idle</span>
-      </div>
-      <div class="bar">
-        <input id="wp-name" placeholder="waypoint-name (e.g. pier-view)" value="pier-view" />
-        <button id="wp-save-btn">Save Waypoint</button>
-        <label><input type="checkbox" id="lc-rr" /> RR</label>
-        <label><input type="checkbox" id="lc-aniso" checked /> 16x Aniso</label>
-        <label><input type="checkbox" id="lc-reactive" checked /> Reactive</label>
-        <button id="lc-apply-btn">Apply live_ctrl.ini</button>
-      </div>
-      <div class="bar">
-        <label>Preset:</label>
-        <select id="cp-preset">
-          <option value="LARP_RR=0 LARP_ANISO_16=1 LARP_DLSS_REACTIVE_MASK=1">Recommended (16x Aniso + Reactive)</option>
-          <option value="LARP_RR=1 LARP_ANISO_16=1 LARP_DLSS_REACTIVE_MASK=1">Ray Reconstruction (LARP_RR=1)</option>
-          <option value="LARP_RR=0 LARP_ANISO_16=0 LARP_DLSS_REACTIVE_MASK=0 LARP_DLSS_MIP_BIAS=0">A/B Toggles OFF</option>
-        </select>
-        <code id="cp-preset-env"></code>
-      </div>
-      <div class="bar" id="bm-pose-bar">
-        <span id="bm-pose-summary" class="pill">Pose: detached</span>
-        <span id="bm-orbit-badge" class="pill">Detached</span>
-        <button id="bm-pose-refresh">Refresh Pose</button>
-      </div>
-      <div class="bar">
-        <input id="bm-x" placeholder="X" size="6" />
-        <input id="bm-y" placeholder="Y" size="6" />
-        <input id="bm-z" placeholder="Z" size="6" />
-        <input id="bm-yaw" placeholder="Yaw" size="5" />
-        <input id="bm-tod" placeholder="HH:MM" size="5" />
-        <label><input type="checkbox" id="bm-freeze" /> Freeze</label>
-        <input id="bm-weather" placeholder="Weather" size="10" />
-        <button id="bm-apply-btn" disabled>Apply Tier-2</button>
-      </div>
-      <div class="bar">
-        <label>Settle (s): <input id="bm-settle" type="number" min="1" max="120" value="15" size="4" /></label>
-        <label><input type="checkbox" id="bm-orbit-guard" checked /> Idle Orbit Guard</label>
-        <button id="bm-batch-btn" disabled>Run 4-Scene Tier-2 Batch</button>
-      </div>
-      <pre id="copilot-out">Loading Co-Pilot status &amp; fixtures...</pre>
-    </section>
-    <section id="tab-passes" class="panel">
-      <div class="bar">
-        <label>Run: <select id="pass-run"></select></label>
-        <label>Pass: <select id="pass-file"></select></label>
-        <select id="pass-mode">
-          <option value="raw">Raw</option>
-          <option value="tonemap">HDR Tonemap</option>
-          <option value="heatmap">Reactive Heatmap</option>
-          <option value="depth">Depth Linear</option>
-          <option value="mv">Motion Vectors</option>
-          <option value="r11g11b10">R11G11B10 HDR</option>
-        </select>
-        <label>Stretch: <input id="pass-stretch" type="range" min="1" max="10" step="1" value="1" /> <span id="pass-stretch-val">1x</span></label>
-        <button id="pass-refresh-btn">Refresh</button>
-      </div>
-      <div class="split">
-        <img id="pass-img-raw" alt="Raw presented frame" />
-        <img id="pass-img-buf" alt="Intermediate pass buffer" />
-      </div>
-      <pre id="passes-meta">Pass metadata table (shader hash / format / size)</pre>
-    </section>
-  </main>
+
+    <main>
+      <section id="tab-builds" class="panel active">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Sealed Builds</h2><span id="builds-count" class="badge">0</span></div>
+            <div id="builds-table"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>Upstream PR &amp; Issue Watch</h2>
+              <div class="inline-actions">
+                <input id="pr-repo" value="larpcity/larp" size="16" aria-label="GitHub Repo" />
+                <button id="pr-refresh-btn" class="btn btn-primary" type="button">Check PRs</button>
+              </div>
+            </div>
+            <div id="pr-watch-table"></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Worker &amp; Adapter Profiles (Clean-Room Config)</h2></div>
+          <div id="workers-table"></div>
+        </div>
+        <details class="raw-details"><summary>Raw Builds JSON</summary><pre id="builds-out">Loading builds...</pre></details>
+      </section>
+
+      <section id="tab-bench" class="panel">
+        <div class="bar card">
+          <label>Baseline: <select id="cmp-base"></select></label>
+          <label>Head: <select id="cmp-head"></select></label>
+          <button id="cmp-btn" class="btn btn-primary" type="button">Compare Runs</button>
+          <button id="copy-md-btn" class="btn btn-ghost" type="button">Copy PR Markdown</button>
+          <button id="pkg-pr-btn" class="btn btn-ghost" type="button">Export PR Bundle</button>
+          <span id="verdict-badge" class="badge">--</span>
+        </div>
+        <div id="p99-badges" class="bar"></div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>PresentMon Frame Pacing</h2></div>
+            <div id="cmp-table"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>play.log CPU &amp; Memory Decomposition</h2></div>
+            <div id="cmp-log-table"></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>4-Scene Batch Breakdown</h2></div>
+          <div id="cmp-scenes-table"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>All Indexed Runs</h2></div>
+          <div id="runs-table"></div>
+        </div>
+        <details class="raw-details"><summary>PR Markdown &amp; Raw Runs JSON</summary><pre id="cmp-md">Select Baseline and Head runs, then click Compare Runs.</pre><pre id="runs-out">Loading runs...</pre></details>
+      </section>
+
+      <section id="tab-visual" class="panel">
+        <div class="card">
+          <div class="card-head"><h2>Visual Regression Gate ((A) Blocks / (B) Banding / (C) Speckles)</h2></div>
+          <div class="bar">
+            <label>Run: <select id="vis-run"></select></label>
+            <button id="vis-run-btn" class="btn btn-primary" type="button">Score Visual Gate</button>
+            <label><input type="checkbox" id="visual-stretch10x" /> 10x Brightness Stretch</label>
+          </div>
+          <div id="vis-thumbs" class="thumbs"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>4x Nearest-Neighbor Visual Diff &amp; SSIM / PSNR</h2></div>
+          <div class="bar">
+            <label>Base Run: <select id="vdiff-base"></select></label>
+            <label>Head Run: <select id="vdiff-head"></select></label>
+            <select id="vdiff-stretch"><option value="1">1x</option><option value="5">5x</option><option value="10">10x</option></select>
+            <button id="vdiff-btn" class="btn btn-primary" type="button">Compute 4x NN Diff</button>
+          </div>
+          <div id="vdiff-badges" class="bar"></div>
+          <div class="diff-img-wrap"><img id="vdiff-img" class="pixelated" alt="4x nearest-neighbor visual diff crop" /></div>
+        </div>
+        <details class="raw-details"><summary>Raw Visual Gate JSON</summary><pre id="visual-out">Select a run and click Score Visual Gate.</pre></details>
+      </section>
+
+      <section id="tab-copilot" class="panel">
+        <div class="card">
+          <div class="bar">
+            <input id="cp-scene" placeholder="scene-name (e.g. night-shoreline)" value="night-shoreline" />
+            <select id="cp-stretch"><option value="1">1x</option><option value="5">5x</option><option value="10" selected>10x</option></select>
+            <label><input type="checkbox" id="cp-beep" checked /> Beep</label>
+            <button id="cp-capture-btn" class="btn btn-primary" type="button">Capture 15s</button>
+            <button id="cp-passes-btn" class="btn btn-ghost" type="button">Trigger passes_now</button>
+            <span id="cp-countdown" class="badge">idle</span>
+          </div>
+          <div class="bar">
+            <input id="wp-name" placeholder="waypoint-name (e.g. pier-view)" value="pier-view" />
+            <button id="wp-save-btn" class="btn btn-ghost" type="button">Save Waypoint</button>
+            <button id="wp-warp-btn" class="btn btn-ghost" type="button">Warp to Waypoint</button>
+            <label><input type="checkbox" id="lc-rr" /> RR</label>
+            <label><input type="checkbox" id="lc-aniso" checked /> 16x Aniso</label>
+            <label><input type="checkbox" id="lc-reactive" checked /> Reactive</label>
+            <button id="lc-apply-btn" class="btn btn-ghost" type="button">Apply live_ctrl.ini</button>
+          </div>
+          <div class="bar">
+            <label>Preset:</label>
+            <select id="cp-preset">
+              <option value="LARP_RR=0 LARP_ANISO_16=1 LARP_DLSS_REACTIVE_MASK=1">Recommended (16x Aniso + Reactive)</option>
+              <option value="LARP_RR=1 LARP_ANISO_16=1 LARP_DLSS_REACTIVE_MASK=1">Ray Reconstruction (LARP_RR=1)</option>
+              <option value="LARP_RR=0 LARP_ANISO_16=0 LARP_DLSS_REACTIVE_MASK=0 LARP_DLSS_MIP_BIAS=0">A/B Toggles OFF</option>
+            </select>
+            <code id="cp-preset-env"></code>
+          </div>
+          <div class="bar" id="bm-pose-bar">
+            <span id="bm-pose-summary" class="badge">Pose: detached</span>
+            <span id="bm-orbit-badge" class="badge">Detached</span>
+            <span id="bm-ready-badge" class="badge">Unsettled</span>
+            <button id="bm-pose-refresh" class="btn btn-ghost" type="button">Refresh Pose</button>
+          </div>
+          <div class="bar">
+            <input id="bm-x" placeholder="X" size="6" />
+            <input id="bm-y" placeholder="Y" size="6" />
+            <input id="bm-z" placeholder="Z" size="6" />
+            <input id="bm-yaw" placeholder="Yaw" size="5" />
+            <input id="bm-tod" placeholder="HH:MM" size="5" />
+            <label><input type="checkbox" id="bm-freeze" /> Freeze</label>
+            <input id="bm-weather" placeholder="Weather" size="10" />
+            <button id="bm-apply-btn" class="btn btn-ghost" type="button" disabled>Apply Tier-2</button>
+          </div>
+          <div class="bar">
+            <label>Settle (s): <input id="bm-settle" type="number" min="1" max="120" value="15" size="4" /></label>
+            <label><input type="checkbox" id="bm-orbit-guard" checked /> Idle Orbit Guard</label>
+            <button id="bm-batch-btn" class="btn btn-primary" type="button" disabled>Run 4-Scene Tier-2 Batch</button>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card"><div class="card-head"><h2>Waypoints</h2></div><div id="waypoints-table"></div></div>
+          <div class="card"><div class="card-head"><h2>SHA-256 Fixtures</h2></div><div id="fixtures-table"></div></div>
+        </div>
+        <details class="raw-details"><summary>Raw Co-Pilot Status JSON</summary><pre id="copilot-out">Loading Co-Pilot status &amp; fixtures...</pre></details>
+      </section>
+
+      <section id="tab-passes" class="panel">
+        <div class="card">
+          <div class="bar">
+            <label>Run: <select id="pass-run"></select></label>
+            <label>Pass: <select id="pass-file"></select></label>
+            <select id="pass-mode">
+              <option value="raw">Raw</option>
+              <option value="tonemap">HDR Tonemap</option>
+              <option value="heatmap">Reactive Heatmap</option>
+              <option value="depth">Depth Linear</option>
+              <option value="mv">Motion Vectors</option>
+              <option value="r11g11b10">R11G11B10 HDR</option>
+            </select>
+            <label>Stretch: <input id="pass-stretch" type="range" min="1" max="10" step="1" value="1" /> <span id="pass-stretch-val">1x</span></label>
+            <label><input type="checkbox" id="pass-pixelated" checked /> Pixelated (NN)</label>
+            <button id="pass-refresh-btn" class="btn btn-ghost" type="button">Refresh</button>
+          </div>
+          <div class="split">
+            <img id="pass-img-raw" class="pixelated" alt="Raw presented frame" />
+            <img id="pass-img-buf" class="pixelated" alt="Intermediate pass buffer" />
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Pass Manifest &amp; Buffers</h2></div>
+          <div id="passes-table"></div>
+        </div>
+        <details class="raw-details"><summary>Raw Pass Metadata JSON</summary><pre id="passes-meta">Pass metadata table (shader hash / format / size)</pre></details>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="cmd-palette">
+    <div class="palette-box">
+      <input id="cmd-input" type="search" placeholder="Jump to tab or run action (builds, bench, visual, copilot, passes, pr-watch)..." />
+      <div id="cmd-results" class="palette-list"></div>
+    </div>
+  </dialog>
+
   <script type="module" src="/app.js"></script>
 </body>
 </html>

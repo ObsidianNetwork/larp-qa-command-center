@@ -8,6 +8,8 @@ import re
 import statistics as st
 from typing import Any
 
+from larp_qa import log_metrics
+
 DRED_BREADCRUMB_OPS: dict[int, str] = {
     0: "SETMARKER",
     1: "BEGINEVENT",
@@ -94,6 +96,7 @@ def triage_run(run_dir: str | Path) -> dict[str, Any]:
             if isinstance(rec.get("dropped"), (int, float)):
                 dropped_sum += int(rec["dropped"])
 
+    play_log_metrics = log_metrics.parse_play_log(rdir)
     ok = len(crashes) == 0 and dropped_sum == 0
     return {
         "ok": ok,
@@ -110,4 +113,5 @@ def triage_run(run_dir: str | Path) -> dict[str, Any]:
             "shared_mb_max": round(max(shared_vals), 1) if shared_vals else None,
             "dropped_sum": dropped_sum,
         },
+        "play_log": play_log_metrics,
     }

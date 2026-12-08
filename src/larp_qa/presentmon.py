@@ -7,10 +7,13 @@ hitch stalls (>150 ms and >250 ms per minute), and CPU-busy vs GPU-busy split.
 from __future__ import annotations
 
 import csv
+import json
 import math
 import statistics as st
 from pathlib import Path
 from typing import Any
+
+from larp_qa import log_metrics
 
 STALL_MS = (150.0, 250.0)
 
@@ -167,6 +170,88 @@ def summarize_rows(
     }
 
 
+_DELTA_KEYS = (
+    "fps_mean",
+    "fps_1pct_low",
+    "fps_0_1pct_low",
+    "ft_p50_ms",
+    "ft_p90_ms",
+    "ft_p99_ms",
+    "ft_p999_ms",
+    "ft_max_ms",
+    "stalls_150_per_min",
+    "stalls_250_per_min",
+    "cpu_busy_med_ms",
+    "gpu_busy_med_ms",
+)
+
+
+def _compute_delta(base: dict[str, Any], head: dict[str, Any]) -> dict[str, float | None]:
+    delta: dict[str, float | None] = {}
+    for k in _DELTA_KEYS:
+        bv, hv = base.get(k), head.get(k)
+        delta[k] = round(float(hv) - float(bv), 2) if (bv is not None and hv is not None) else None
+    return delta
+
+
+def discover_scene_csvs(run_dir: str | Path) -> dict[str, Path]:
+    """Discover per-scene PresentMon CSVs in deterministic order (`batch_4scene_summary.json` or glob)."""
+    rdir = Path(run_dir)
+    if not rdir.is_dir():
+        return {}
+    found: dict[str, Path] = {}
+    sum_file = rdir / "batch_4scene_summary.json"
+    if sum_file.is_file():
+        try:
+            data = json.loads(sum_file.read_text(encoding="utf-8"))
+            for sc in data.get("scenes", []):
+                sname = str(sc.get("scene") or "").strip()
+                csv_name = str(sc.get("presentmon_csv") or "").strip()
+                if sname and csv_name:
+                    p = (rdir / csv_name).resolve()
+                    if p.is_file() and p.is_relative_to(rdir.resolve()):
+                        found[sname] = p
+        except (OSError, json.JSONDecodeError):
+            pass
+    for p in sorted(rdir.glob("*_presentmon.csv")):
+        if not p.is_file():
+            continue
+        sname = p.name[: -len("_presentmon.csv")]
+        if sname and sname not in found:
+            found[sname] = p
+    return found
+
+
+def summarize_run(
+    run_or_csv: str | Path,
+    *,
+    from_s: float = 0.0,
+    to_s: float | None = None,
+) -> dict[str, Any]:
+    """Summarize a single PresentMon CSV or a multi-scene batch run directory."""
+    p = Path(run_or_csv)
+    if p.is_dir():
+        scene_csvs = discover_scene_csvs(p)
+        if scene_csvs:
+            scenes: dict[str, dict[str, Any]] = {}
+            pooled_rows: list[dict[str, float | None]] = []
+            for sname, csv_p in scene_csvs.items():
+                rows = load_presentmon_csv(csv_p)
+                scenes[sname] = summarize_rows(rows, from_s=from_s, to_s=to_s)
+                for r in rows:
+                    s_val = float(r.get("s") or 0.0)
+                    if s_val >= from_s and (to_s is None or s_val <= to_s):
+                        pooled_rows.append({**r, "s": 0.0})
+            overall = summarize_rows(pooled_rows, from_s=0.0, to_s=None)
+            overall["scene_count"] = len(scenes)
+            overall["scenes"] = scenes
+            return overall
+    summary = summarize_rows(load_presentmon_csv(p), from_s=from_s, to_s=to_s)
+    summary["scene_count"] = 0
+    summary["scenes"] = {}
+    return summary
+
+
 def compare_runs(
     base_path: str | Path,
     head_path: str | Path,
@@ -174,35 +259,54 @@ def compare_runs(
     from_s: float = 0.0,
     to_s: float | None = None,
 ) -> dict[str, Any]:
-    """Compare before (`base_path`) vs after (`head_path`) PresentMon CSVs over the same window."""
-    base = summarize_rows(load_presentmon_csv(base_path), from_s=from_s, to_s=to_s)
-    head = summarize_rows(load_presentmon_csv(head_path), from_s=from_s, to_s=to_s)
-    delta: dict[str, float | None] = {}
-    for k in (
-        "fps_mean",
-        "fps_1pct_low",
-        "fps_0_1pct_low",
-        "ft_p50_ms",
-        "ft_p90_ms",
-        "ft_p99_ms",
-        "ft_p999_ms",
-        "ft_max_ms",
-        "stalls_150_per_min",
-        "stalls_250_per_min",
-    ):
-        bv, hv = base.get(k), head.get(k)
-        delta[k] = round(hv - bv, 2) if (bv is not None and hv is not None) else None
+    """Compare before (`base_path`) vs after (`head_path`) PresentMon CSVs/batches and `play.log` metrics."""
+    bp, hp = Path(base_path), Path(head_path)
+    base = summarize_run(bp, from_s=from_s, to_s=to_s)
+    head = summarize_run(hp, from_s=from_s, to_s=to_s)
+    delta = _compute_delta(base, head)
+
+    b_scenes = base.get("scenes") or {}
+    h_scenes = head.get("scenes") or {}
+    scene_comps: dict[str, dict[str, Any]] = {}
+    for sname, b_sc in b_scenes.items():
+        if sname in h_scenes:
+            h_sc = h_scenes[sname]
+            scene_comps[sname] = {"base": b_sc, "head": h_sc, "delta": _compute_delta(b_sc, h_sc)}
+
+    b_log = log_metrics.parse_play_log(bp) if bp.is_dir() else {"present": False}
+    h_log = log_metrics.parse_play_log(hp) if hp.is_dir() else {"present": False}
+    play_log_cmp = log_metrics.compare_play_logs(
+        b_log,
+        h_log,
+        base_cpu_busy_ms=base.get("cpu_busy_med_ms"),
+        head_cpu_busy_ms=head.get("cpu_busy_med_ms"),
+        base_gpu_busy_ms=base.get("gpu_busy_med_ms"),
+        head_gpu_busy_ms=head.get("gpu_busy_med_ms"),
+    )
+
     return {
         "ok": base["frames"] > 0 and head["frames"] > 0,
         "window": {"from_s": from_s, "to_s": to_s},
         "base": base,
         "head": head,
         "delta": delta,
+        "scenes": scene_comps,
+        "play_log": play_log_cmp,
     }
 
 
+def _fmt_val(v: float | int | None, unit: str = "") -> str:
+    return f"{v}{unit}" if v is not None else "n/a"
+
+
+def _fmt_delta(v: float | int | None, unit: str = "", digits: int = 2) -> str:
+    if v is None:
+        return "n/a"
+    return f"{float(v):+.{digits}f}{unit}" if digits > 0 else f"{int(round(float(v))):+d}{unit}"
+
+
 def format_compare_markdown(comp: dict[str, Any], *, base_label: str = "Base", head_label: str = "Head") -> str:
-    """Render a `larpcity/larp` PR-ready Markdown Before/After table."""
+    """Render a `larpcity/larp` PR-ready Markdown Before/After table (with scenes & `play.log` deltas)."""
     b, h, d = comp["base"], comp["head"], comp["delta"]
     rows = [
         ("FPS mean", "fps_mean", ""),
@@ -212,6 +316,8 @@ def format_compare_markdown(comp: dict[str, Any], *, base_label: str = "Base", h
         ("FrameTime p99", "ft_p99_ms", " ms"),
         ("FrameTime p999", "ft_p999_ms", " ms"),
         ("FrameTime max", "ft_max_ms", " ms"),
+        ("CPUBusy med", "cpu_busy_med_ms", " ms"),
+        ("GPUBusy med", "gpu_busy_med_ms", " ms"),
         ("Stalls >150ms/min", "stalls_150_per_min", ""),
         ("Stalls >250ms/min", "stalls_250_per_min", ""),
     ]
@@ -220,8 +326,48 @@ def format_compare_markdown(comp: dict[str, Any], *, base_label: str = "Base", h
         "|---|---:|---:|---:|",
     ]
     for title, key, unit in rows:
-        bv = f"{b[key]}{unit}" if b.get(key) is not None else "n/a"
-        hv = f"{h[key]}{unit}" if h.get(key) is not None else "n/a"
-        dv = f"{d[key]:+.2f}{unit}" if d.get(key) is not None else "n/a"
-        lines.append(f"| {title} | {bv} | {hv} | {dv} |")
+        lines.append(f"| {title} | {_fmt_val(b.get(key), unit)} | {_fmt_val(h.get(key), unit)} | {_fmt_delta(d.get(key), unit)} |")
+
+    pl = comp.get("play_log") or {}
+    if pl.get("base_present") or pl.get("head_present"):
+        dec = pl.get("decomposition") or {}
+        bf, hf = (pl.get("base") or {}).get("frame_3d", {}), (pl.get("head") or {}).get("frame_3d", {})
+        bm, hm = (pl.get("base") or {}).get("memory", {}), (pl.get("head") or {}).get("memory", {})
+        bp, hp = (pl.get("base") or {}).get("pipelines", {}), (pl.get("head") or {}).get("pipelines", {})
+        pd = pl.get("delta") or {}
+        lines.extend([
+            "",
+            f"| Subsystem / Memory (`play.log`) | {base_label} | {head_label} | Delta |",
+            "|---|---:|---:|---:|",
+            f"| `prep_3d_med` (`preparing`) | {_fmt_val(bf.get('prep_3d_med_ms'), ' ms')} | {_fmt_val(hf.get('prep_3d_med_ms'), ' ms')} | {_fmt_delta(pd.get('prep_3d_med_ms'), ' ms')} |",
+            f"| `non_prep_cpu` (`CPUBusy - prep`) | {_fmt_val(dec.get('base_non_prep_cpu_ms'), ' ms')} | {_fmt_val(dec.get('head_non_prep_cpu_ms'), ' ms')} | {_fmt_delta(dec.get('delta_non_prep_cpu_ms'), ' ms')} |",
+            f"| `gpu_wait_3d_med` | {_fmt_val(bf.get('gpu_wait_3d_med_ms'), ' ms')} | {_fmt_val(hf.get('gpu_wait_3d_med_ms'), ' ms')} | {_fmt_delta(pd.get('gpu_wait_3d_med_ms'), ' ms')} |",
+            f"| Shared GPU MB (`3D med`) | {_fmt_val(bm.get('shared_3d_med_mb'), ' MB')} | {_fmt_val(hm.get('shared_3d_med_mb'), ' MB')} | {_fmt_delta(pd.get('shared_3d_med_mb'), ' MB', 1)} |",
+            f"| Shared GPU MB (`max`) | {_fmt_val(bm.get('shared_max_mb'), ' MB')} | {_fmt_val(hm.get('shared_max_mb'), ' MB')} | {_fmt_delta(pd.get('shared_max_mb'), ' MB', 1)} |",
+            f"| Card VRAM MB (`max`) | {_fmt_val(bm.get('card_max_mb'), ' MB')} | {_fmt_val(hm.get('card_max_mb'), ' MB')} | {_fmt_delta(pd.get('card_max_mb'), ' MB', 1)} |",
+            f"| Process Private RAM (`max`) | {_fmt_val(bm.get('process_max_mb'), ' MB')} | {_fmt_val(hm.get('process_max_mb'), ' MB')} | {_fmt_delta(pd.get('process_max_mb'), ' MB', 1)} |",
+            f"| Objects Waiting (`max`) | {_fmt_val(bm.get('objects_waiting_max'))} | {_fmt_val(hm.get('objects_waiting_max'))} | {_fmt_delta(pd.get('objects_waiting_max'), '', 0)} |",
+            f"| `created_without_blob` | {_fmt_val(bp.get('created_without_blob'))} | {_fmt_val(hp.get('created_without_blob'))} | {_fmt_delta(pd.get('created_without_blob'), '', 0)} |",
+            f"| `shader_cache_misses` | {_fmt_val(bp.get('shader_cache_misses'))} | {_fmt_val(hp.get('shader_cache_misses'))} | {_fmt_delta(pd.get('shader_cache_misses'), '', 0)} |",
+        ])
+        if pl.get("flags"):
+            lines.append("")
+            lines.append("**Auto-Flagged Alerts:** " + "; ".join(f"`{f['code']}` ({f['detail']})" for f in pl["flags"]))
+
+    scenes = comp.get("scenes") or {}
+    if scenes:
+        lines.extend([
+            "",
+            "| Scene | FPS Base -> Head | p99 Base -> Head | CPUBusy Base -> Head | GPUBusy Base -> Head |",
+            "|---|---:|---:|---:|---:|",
+        ])
+        for sname, sc in scenes.items():
+            sb, sh, sd = sc["base"], sc["head"], sc["delta"]
+            lines.append(
+                f"| {sname} | {sb.get('fps_mean')} -> {sh.get('fps_mean')} ({_fmt_delta(sd.get('fps_mean'))}) | "
+                f"{sb.get('ft_p99_ms')} -> {sh.get('ft_p99_ms')} ms | "
+                f"{sb.get('cpu_busy_med_ms')} -> {sh.get('cpu_busy_med_ms')} ms | "
+                f"{sb.get('gpu_busy_med_ms')} -> {sh.get('gpu_busy_med_ms')} ms |"
+            )
+
     return "\n".join(lines) + "\n"

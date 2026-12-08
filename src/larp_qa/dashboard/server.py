@@ -4,11 +4,12 @@ Security invariants:
 - Binds strictly to `127.0.0.1` / `localhost`.
 - Enforces loopback `Host` header (`403` on non-loopback).
 - Enforces same-origin `Origin` / `Sec-Fetch-Site` check on all `POST` endpoints (`403` on cross-origin).
-- Enforces `Path.is_relative_to` containment on all run, pass, and image routes.
+- Enforces `Path.is_relative_to` containment on all run, pass, diff, and image routes.
 """
 
 from __future__ import annotations
 
+import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -17,7 +18,19 @@ import threading
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from larp_qa import copilot, pass_viewer, presentmon, seal, triage, visual_gate
+from larp_qa import (
+    __version__,
+    bisect,
+    copilot,
+    pass_viewer,
+    pr_watch,
+    presentmon,
+    seal,
+    triage,
+    visual_diff,
+    visual_gate,
+    workers,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
@@ -58,10 +71,12 @@ def _dir_sig(d: Path) -> int:
             "telemetry.jsonl",
             "play.log",
             "copilot_summary.json",
+            "batch_4scene_summary.json",
             "pass_manifest.json",
         )
     ]
     if d.is_dir():
+        files.extend(sorted(d.glob("*_presentmon.csv")))
         files.extend(sorted(d.glob("passes-*/pass_manifest.json")))
         files.extend(sorted(d.glob("frame-*.png")))
     for p in files:
@@ -119,7 +134,7 @@ def collect_runs(
                 sources.append(("_runs", rdir))
     if copilot_dir is not None and copilot_dir.is_dir():
         for rdir in sorted(copilot_dir.iterdir()):
-            if rdir.is_dir() and rdir.name != "waypoints":
+            if rdir.is_dir() and rdir.name not in ("waypoints", "pr-evidence", ".qa_diff_cache"):
                 sources.append(("_copilot", rdir))
     for bname, rdir in sources:
         sig = _dir_sig(rdir)
@@ -131,15 +146,20 @@ def collect_runs(
         tri = triage.triage_run(rdir)
         pm: dict[str, Any] | None = None
         try:
-            pm = presentmon.summarize_rows(presentmon.load_presentmon_csv(rdir))
+            pm = presentmon.summarize_run(rdir)
         except FileNotFoundError:
             pm = None
+        pl = tri.get("play_log") or {}
+        prep_3d = (pl.get("frame_3d") or {}).get("prep_3d_med_ms") if pl.get("present") else None
+        if pm and pm.get("cpu_busy_med_ms") is not None and prep_3d is not None:
+            pm["non_prep_cpu_ms"] = round(float(pm["cpu_busy_med_ms"]) - float(prep_3d), 2)
         entry = {
             "build": bname,
             "run": rdir.name,
             "verdict": tri["verdict"],
             "crashes": tri["crash_count"],
             "telemetry": tri["telemetry"],
+            "play_log": pl,
             "presentmon": pm,
         }
         with _CACHE_LOCK:
@@ -182,6 +202,34 @@ def make_server(
             if cand2.is_relative_to(croot) and cand2.is_dir():
                 return cand2
         return None
+
+    def _resolve_diff_images(qs: dict[str, list[str]]) -> tuple[Path, Path]:
+        base_dir = _resolve_run((qs.get("base_build") or [""])[0], (qs.get("base_run") or [""])[0])
+        head_dir = _resolve_run((qs.get("head_build") or [""])[0], (qs.get("head_run") or [""])[0])
+        if base_dir is None or head_dir is None:
+            raise ValueError("invalid base or head run")
+        bf = (qs.get("base_file") or [""])[0]
+        hf = (qs.get("head_file") or [""])[0]
+        if bf:
+            bp = (base_dir / bf).resolve()
+            if not bp.is_relative_to(base_dir) or not bp.is_file():
+                raise PermissionError("base_file outside run directory")
+        else:
+            b_shots = visual_gate.find_run_screenshots(base_dir)
+            if not b_shots:
+                raise FileNotFoundError("no screenshots in base run")
+            bp = b_shots[-1]
+        if hf:
+            hp = (head_dir / hf).resolve()
+            if not hp.is_relative_to(head_dir) or not hp.is_file():
+                raise PermissionError("head_file outside run directory")
+        else:
+            h_shots = visual_gate.find_run_screenshots(head_dir)
+            if not h_shots:
+                raise FileNotFoundError("no screenshots in head run")
+            by_name = {p.name.lower(): p for p in h_shots}
+            hp = by_name.get(bp.name.lower(), h_shots[-1])
+        return bp, hp
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -234,11 +282,15 @@ def make_server(
             elif p == "/styles.css":
                 self._send_static("styles.css", "text/css; charset=utf-8")
             elif p == "/api/health":
-                self._send_json(HTTPStatus.OK, {"ok": True, "mode": "localhost", "builds_dir": root.name})
+                self._send_json(HTTPStatus.OK, {"ok": True, "version": __version__, "mode": "localhost", "builds_dir": root.name})
             elif p == "/api/builds":
                 self._send_json(HTTPStatus.OK, {"ok": True, "builds": collect_builds(root)})
             elif p == "/api/runs":
                 self._send_json(HTTPStatus.OK, {"ok": True, "runs": collect_runs(root, rroot, croot)})
+            elif p == "/api/workers":
+                self._send_json(HTTPStatus.OK, workers.load_workers())
+            elif p == "/api/pr-watch":
+                self._send_json(HTTPStatus.OK, pr_watch.load_cached_pr_watch())
             elif p == "/api/compare":
                 bb = (qs.get("base_build") or [""])[0]
                 br = (qs.get("base_run") or [""])[0]
@@ -256,8 +308,40 @@ def make_server(
                     return
                 try:
                     comp = presentmon.compare_runs(base_dir, head_dir, from_s=from_s)
+                    h_tri = triage.triage_run(head_dir)
+                    pose_ok = bisect._load_batch_pose_ok(head_dir)
+                    verdict = bisect.evaluate_ab_verdict(comp, head_triage=h_tri, pose_matched=pose_ok)
                     md = presentmon.format_compare_markdown(comp, base_label=base_dir.name, head_label=head_dir.name)
-                    self._send_json(HTTPStatus.OK, {"ok": True, "compare": comp, "markdown": md})
+                    self._send_json(HTTPStatus.OK, {"ok": True, "verdict": verdict, "compare": comp, "markdown": md})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/visual-diff":
+                try:
+                    stretch = float((qs.get("stretch") or ["1"])[0])
+                    bp, hp = _resolve_diff_images(qs)
+                    metrics = visual_diff.compute_image_metrics(bp, hp, stretch=stretch)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "base_file": bp.name, "head_file": hp.name, "metrics": metrics})
+                except PermissionError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/visual-diff/image":
+                try:
+                    zoom = int((qs.get("zoom") or ["4"])[0])
+                    stretch = float((qs.get("stretch") or ["1"])[0])
+                    crop_size = int((qs.get("crop_size") or ["96"])[0])
+                    bp, hp = _resolve_diff_images(qs)
+                    cdir = (croot / ".qa_diff_cache").resolve()
+                    cdir.mkdir(parents=True, exist_ok=True)
+                    key = hashlib.sha256(
+                        f"{bp}:{bp.stat().st_mtime_ns}:{hp}:{hp.stat().st_mtime_ns}:{zoom}:{stretch:.2f}:{crop_size}".encode("utf-8")
+                    ).hexdigest()[:16]
+                    out_png = cdir / f"diff_{key}.png"
+                    if not out_png.is_file():
+                        visual_diff.render_zoomed_diff_crop(bp, hp, out_png, crop_size=crop_size, zoom=zoom, stretch=stretch)
+                    self._send_bytes(out_png.read_bytes(), "image/png")
+                except PermissionError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             elif p == "/api/copilot/status":
@@ -302,7 +386,12 @@ def make_server(
             elif p == "/api/events":
                 with state_lock:
                     busy = bool(copilot_state["busy"])
-                payload = json.dumps({"builds": len(collect_builds(root)), "runs": len(collect_runs(root, rroot, croot)), "copilot_busy": busy})
+                payload = json.dumps({
+                    "builds": len(collect_builds(root)),
+                    "runs": len(collect_runs(root, rroot, croot)),
+                    "copilot_busy": busy,
+                    "pr_attention": pr_watch.load_cached_pr_watch().get("attention_count", 0),
+                })
                 body = f"event: snapshot\ndata: {payload}\n\n".encode("utf-8")
                 self._send_bytes(body, "text/event-stream; charset=utf-8")
             else:
@@ -317,7 +406,37 @@ def make_server(
             if body is None:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid JSON body"})
                 return
-            if p == "/api/copilot/capture":
+            if p == "/api/pr-watch/refresh":
+                repo = str(body.get("repo") or "larpcity/larp").strip()
+                try:
+                    self._send_json(HTTPStatus.OK, pr_watch.check_pr_watch(repo=repo))
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/pr-package":
+                base_dir = _resolve_run(str(body.get("base_build") or ""), str(body.get("base_run") or ""))
+                head_dir = _resolve_run(str(body.get("head_build") or ""), str(body.get("head_run") or ""))
+                name = str(body.get("name") or "").strip()
+                if base_dir is None or head_dir is None or not name or not copilot._SCENE_RE.match(name):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid base/head run or bundle name"})
+                    return
+                ev_root = (croot / "pr-evidence").resolve()
+                out_dir = (ev_root / name).resolve()
+                if not out_dir.is_relative_to(ev_root) or out_dir == ev_root:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bundle path escapes copilot pr-evidence dir"})
+                    return
+                try:
+                    res = visual_diff.package_pr_evidence(
+                        base_dir,
+                        head_dir,
+                        out_dir,
+                        title=str(body.get("title") or f"{base_dir.name} vs {head_dir.name}"),
+                        zoom=int(body.get("zoom") or 4),
+                        stretch=float(body.get("stretch") or 1.0),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/copilot/capture":
                 scene = str(body.get("scene") or "").strip()
                 if not scene or not copilot._SCENE_RE.match(scene):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid scene name"})
@@ -361,6 +480,28 @@ def make_server(
                         time_of_day=body.get("time_of_day"),
                         fixture=body.get("fixture"),
                         notes=body.get("notes"),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            elif p == "/api/copilot/warp":
+                name = str(body.get("name") or "").strip()
+                sub = str(body.get("scene") or "_live").strip()
+                if not sub or not copilot._SCENE_RE.match(sub):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid scene/target"})
+                    return
+                target_dir = (croot / sub).resolve()
+                if not target_dir.is_relative_to(croot) or target_dir == croot:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "target outside copilot_dir"})
+                    return
+                try:
+                    res = copilot.warp_to_waypoint(
+                        name,
+                        croot,
+                        target_dir,
+                        time_of_day=body.get("time_of_day"),
+                        freeze_time=body.get("freeze_time"),
+                        weather=body.get("weather"),
                     )
                     self._send_json(HTTPStatus.OK, res)
                 except Exception as exc:

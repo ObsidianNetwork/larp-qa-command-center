@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-FORBIDDEN_EXTS = frozenset({".exe", ".dll", ".pdb", ".dxil", ".raw", ".dmp", ".bin"})
+FORBIDDEN_EXTS = frozenset({".exe", ".dll", ".pdb", ".dxil", ".raw", ".dmp", ".bin", ".prb1"})
 SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".venv", "venv", "node_modules", "dist", "build"})
 
 # Patterns constructed cleanly to avoid self-matching during scrub-check on this repo.

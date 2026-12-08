@@ -8,7 +8,18 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from larp_qa import copilot, presentmon, scrub, seal, triage, visual_gate
+from larp_qa import (
+    bisect,
+    copilot,
+    mcp_server,
+    pr_watch,
+    presentmon,
+    scrub,
+    seal,
+    triage,
+    visual_diff,
+    visual_gate,
+)
 from larp_qa.dashboard import server as dash_server
 
 
@@ -29,7 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_b.add_argument("--to-s", type=float, default=None)
     p_b.add_argument("--json", action="store_true")
 
-    p_c = sub.add_parser("compare", help="Compare before vs after PresentMon 2.x CSVs")
+    p_c = sub.add_parser("compare", help="Compare before vs after PresentMon 2.x CSVs/batches + play.log")
     p_c.add_argument("--base", type=Path, required=True)
     p_c.add_argument("--head", type=Path, required=True)
     p_c.add_argument("--from-s", type=float, default=0.0)
@@ -37,12 +48,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_c.add_argument("--markdown", action="store_true")
     p_c.add_argument("--json", action="store_true")
 
+    p_ab = sub.add_parser("ab-compare", help="Paired A/B verdict (KEEP/HOLD) across PresentMon + play.log")
+    p_ab.add_argument("--base", required=True)
+    p_ab.add_argument("--head", required=True)
+    p_ab.add_argument("--base-seal", type=Path, default=None)
+    p_ab.add_argument("--head-seal", type=Path, default=None)
+    p_ab.add_argument("--runner", default=None)
+    p_ab.add_argument("--out-dir", type=Path, default=None)
+    p_ab.add_argument("--worker", default=None)
+    p_ab.add_argument("--adapter", default=None)
+    p_ab.add_argument("--from-s", type=float, default=0.0)
+    p_ab.add_argument("--to-s", type=float, default=None)
+    p_ab.add_argument("--json", action="store_true")
+
+    p_bi = sub.add_parser("bisect", help="Binary-search ordered builds/commits using A/B verdict gating")
+    p_bi.add_argument("--baseline", type=Path, required=True)
+    p_bi.add_argument("--commits", required=True, help="Comma-separated ordered [good,...,bad] tags/commits")
+    p_bi.add_argument("--runs-map", type=Path, default=None, help="JSON mapping commit -> run_dir")
+    p_bi.add_argument("--builds-dir", type=Path, default=None)
+    p_bi.add_argument("--runner", default=None)
+    p_bi.add_argument("--out-dir", type=Path, default=None)
+    p_bi.add_argument("--worker", default=None)
+    p_bi.add_argument("--adapter", default=None)
+    p_bi.add_argument("--from-s", type=float, default=0.0)
+    p_bi.add_argument("--to-s", type=float, default=None)
+    p_bi.add_argument("--json", action="store_true")
+
     p_v = sub.add_parser("visual-gate", help="Score captured PNGs for Artifacts (A)/(B)/(C)")
     p_v.add_argument("run_dir", type=Path)
     p_v.add_argument("--max-images", type=int, default=5)
     p_v.add_argument("--json", action="store_true")
 
-    p_t = sub.add_parser("triage", help="Triage play.log DRED breadcrumbs, crashes, and telemetry.jsonl")
+    p_vd = sub.add_parser("visual-diff", help="Generate 4x NN zoomed diff crop + SSIM/PSNR metrics")
+    p_vd.add_argument("--base", type=Path, required=True)
+    p_vd.add_argument("--head", type=Path, required=True)
+    p_vd.add_argument("--out", type=Path, required=True)
+    p_vd.add_argument("--zoom", type=int, default=4)
+    p_vd.add_argument("--stretch", type=float, default=1.0)
+    p_vd.add_argument("--crop-size", type=int, default=96)
+    p_vd.add_argument("--roi", default=None, help="Optional x,y,w,h")
+    p_vd.add_argument("--json", action="store_true")
+
+    p_pp = sub.add_parser("pr-package", help="Generate clean-room PR_EVIDENCE.md + 4x NN crops outside git")
+    p_pp.add_argument("--base", type=Path, required=True)
+    p_pp.add_argument("--head", type=Path, required=True)
+    p_pp.add_argument("--out-dir", type=Path, required=True)
+    p_pp.add_argument("--title", default="PR Performance & Visual Evidence")
+    p_pp.add_argument("--zoom", type=int, default=4)
+    p_pp.add_argument("--stretch", type=float, default=1.0)
+    p_pp.add_argument("--max-pairs", type=int, default=3)
+    p_pp.add_argument("--json", action="store_true")
+
+    p_pw = sub.add_parser("pr-watch", help="Check upstream repo PRs/issues for review requests & replies")
+    p_pw.add_argument("--repo", default="larpcity/larp")
+    p_pw.add_argument("--state-path", type=Path, default=None)
+    p_pw.add_argument("--cached", action="store_true")
+    p_pw.add_argument("--json", action="store_true")
+
+    p_t = sub.add_parser("triage", help="Triage play.log DRED breadcrumbs, crashes, memory, and telemetry.jsonl")
     p_t.add_argument("run_dir", type=Path)
     p_t.add_argument("--json", action="store_true")
 
@@ -85,13 +148,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_d.add_argument("--copilot-dir", type=Path, default=None)
     p_d.add_argument("--port", type=int, default=8765)
 
+    sub.add_parser("mcp", help="Run stdlib JSON-RPC 2.0 stdio MCP server (11 tools)")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "bench":
-        res = presentmon.summarize_rows(presentmon.load_presentmon_csv(args.path), from_s=args.from_s, to_s=args.to_s)
+        res = presentmon.summarize_run(args.path, from_s=args.from_s, to_s=args.to_s)
         _emit(res, as_json=args.json, summary=f"frames={res['frames']} fps={res['fps_mean']} p99={res['ft_p99_ms']}ms p999={res['ft_p999_ms']}ms max={res['ft_max_ms']}ms")
         return 0 if res["frames"] > 0 else 1
     if args.cmd == "compare":
@@ -101,10 +165,71 @@ def main(argv: list[str] | None = None) -> int:
         else:
             _emit(res, as_json=args.json, summary=f"fps_delta={res['delta']['fps_mean']} p99_delta={res['delta']['ft_p99_ms']}ms")
         return 0 if res["ok"] else 1
+    if args.cmd == "ab-compare":
+        res = bisect.run_ab_compare(
+            args.base,
+            args.head,
+            base_seal=args.base_seal,
+            head_seal=args.head_seal,
+            runner_cmd=args.runner,
+            out_dir=args.out_dir,
+            adapter=args.adapter,
+            worker=args.worker,
+            from_s=args.from_s,
+            to_s=args.to_s,
+        )
+        _emit(res, as_json=args.json, summary=f"verdict={res['verdict']['verdict']} reasons={res['verdict']['reasons']}")
+        return 0 if res["ok"] and not res["verdict"]["hold"] else 1
+    if args.cmd == "bisect":
+        commits = [c.strip() for c in args.commits.split(",") if c.strip()]
+        rmap = json.loads(args.runs_map.read_text(encoding="utf-8")) if args.runs_map else None
+        res = bisect.bisect_builds(
+            commits,
+            baseline_run=args.baseline,
+            runs_map=rmap,
+            builds_dir=args.builds_dir,
+            runner_cmd=args.runner,
+            out_dir=args.out_dir,
+            adapter=args.adapter,
+            worker=args.worker,
+            from_s=args.from_s,
+            to_s=args.to_s,
+        )
+        _emit(res, as_json=args.json, summary=f"status={res['status']} first_bad={res['first_bad']} last_good={res['last_good']}")
+        return 0 if res["ok"] else 1
     if args.cmd == "visual-gate":
         res = visual_gate.score_run_artifacts(args.run_dir, max_images=args.max_images)
         _emit(res, as_json=args.json, summary=f"scored={res['scored_count']} skipped_dark={res['skipped_dark_frames']} strict_blocks={res.get('max_strict_black_tiles', 0)}")
         return 0 if res["present"] else 1
+    if args.cmd == "visual-diff":
+        roi = tuple(int(x) for x in args.roi.split(",")) if args.roi else None
+        res = visual_diff.render_zoomed_diff_crop(
+            args.base,
+            args.head,
+            args.out,
+            roi=roi,  # type: ignore[arg-type]
+            crop_size=args.crop_size,
+            zoom=args.zoom,
+            stretch=args.stretch,
+        )
+        _emit(res, as_json=args.json, summary=f"ssim={res['metrics']['ssim']} psnr={res['metrics']['psnr_db']}dB out={res['out_png']}")
+        return 0 if res["ok"] else 1
+    if args.cmd == "pr-package":
+        res = visual_diff.package_pr_evidence(
+            args.base,
+            args.head,
+            args.out_dir,
+            title=args.title,
+            zoom=args.zoom,
+            stretch=args.stretch,
+            max_pairs=args.max_pairs,
+        )
+        _emit(res, as_json=args.json, summary=f"ok={res['ok']} crops={res['crop_count']} md={res['markdown_path']}")
+        return 0 if res["ok"] else 1
+    if args.cmd == "pr-watch":
+        res = pr_watch.load_cached_pr_watch(args.state_path) if args.cached else pr_watch.check_pr_watch(repo=args.repo, state_path=args.state_path)
+        _emit(res, as_json=args.json, summary=f"repo={res.get('repo')} attention={res.get('attention_count', 0)}")
+        return 0 if res.get("ok") else 1
     if args.cmd == "triage":
         res = triage.triage_run(args.run_dir)
         _emit(res, as_json=args.json, summary=f"verdict={res['verdict']} crashes={res['crash_count']} fps_med={res['telemetry']['fps_med']}")
@@ -153,6 +278,8 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
         )
         return 0
+    if args.cmd == "mcp":
+        return mcp_server.serve_stdio()
     return 2
 
 

@@ -19,7 +19,22 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from larp_qa import cli, copilot, pass_viewer, presentmon, scrub, seal, triage, visual_gate
+from larp_qa import (
+    bisect,
+    cli,
+    copilot,
+    log_metrics,
+    mcp_server,
+    pass_viewer,
+    pr_watch,
+    presentmon,
+    scrub,
+    seal,
+    triage,
+    visual_diff,
+    visual_gate,
+    workers,
+)
 from larp_qa.dashboard import server as dash_server
 
 
@@ -873,6 +888,268 @@ class TestLarpQaStandalone(unittest.TestCase):
                 finally:
                     gate.set()
                     copilot.run_tier2_4scene_batch = orig_batch  # type: ignore[assignment]
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_v030_play_log_parser_and_wave_decomposition(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bdir = root / "base"
+            hdir = root / "head"
+            bdir.mkdir()
+            hdir.mkdir()
+
+            def write_pm_csv(path: Path, ft_ms: float, cpu_ms: float, gpu_ms: float) -> None:
+                lines = ["CPUStartTime,FrameTime,CPUBusy,GPUBusy"]
+                t = 0.0
+                for _ in range(40):
+                    lines.append(f"{t:.3f},{ft_ms:.3f},{cpu_ms:.3f},{gpu_ms:.3f}")
+                    t += ft_ms
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            for sc in ("sunlit-noon", "golden-dusk", "night-clear", "storm-rain"):
+                write_pm_csv(bdir / f"{sc}_presentmon.csv", 48.0, 47.0, 37.5)
+                write_pm_csv(hdir / f"{sc}_presentmon.csv", 58.0, 57.0, 38.5)
+
+            (bdir / "play.log").write_text(
+                "\n".join([
+                    "2026-12-08T02:35:00Z INFO larp_gpu::host: 50.0 fps, 20.0 ms/frame (0.5 ms preparing: copies 0.0 ms 0.0 MB; 1.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 1 draws/frame; dropped per frame: 0 without a host pipeline (10 being made), 0 indirect executions; busy",
+                    "2026-12-08T02:35:00Z INFO larp_gpu::host:   card memory, the system's count: the card's own in use 800 MB of a budget of 11228 MB, the PC's shared with the card in use 400 MB of 77816 MB",
+                    "2026-12-08T02:36:00Z INFO larp_gpu::pipeline::make: pipelines: every queued one is made, the title gets its input made=100 created_without_blob=0 shader_cache_hits=100 shader_cache_misses=0",
+                    "2026-12-08T02:36:10Z INFO larp_gpu::host: 20.5 fps, 48.8 ms/frame (7.5 ms preparing: copies 2.1 ms 12.0 MB; 37.5 ms on the GPU; 0.4 ms copying back 1.0 MB), 4200 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; busy",
+                    "2026-12-08T02:36:10Z INFO larp_gpu::host:   card memory, the system's count: the card's own in use 8200 MB of a budget of 11228 MB, the PC's shared with the card in use 1140 MB of 77816 MB",
+                    "2026-12-08T02:36:10Z INFO larp_gpu::shadow: memory: process 10300 MB private and resident; host copies of title memory 10 alive 200 MB; placed textures kept 50; snapshot buffers kept 4 MB; submissions started and not finished 1; objects waiting for one to finish 0",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (hdir / "play.log").write_text(
+                "\n".join([
+                    "2026-12-08T02:40:00Z INFO larp_gpu::host: 50.0 fps, 20.0 ms/frame (0.5 ms preparing: copies 0.0 ms 0.0 MB; 1.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 1 draws/frame; dropped per frame: 0 without a host pipeline (10 being made), 0 indirect executions; busy",
+                    "2026-12-08T02:40:00Z INFO larp_gpu::host:   card memory, the system's count: the card's own in use 800 MB of a budget of 11228 MB, the PC's shared with the card in use 450 MB of 77816 MB",
+                    "2026-12-08T02:40:10Z INFO larp_gpu::pipeline::make: pipelines: every queued one is made, the title gets its input made=100 created_without_blob=2 shader_cache_hits=99 shader_cache_misses=1",
+                    "2026-12-08T02:40:20Z INFO larp_gpu::host: 17.2 fps, 58.1 ms/frame (10.3 ms preparing: copies 4.0 ms 18.0 MB; 38.5 ms on the GPU; 0.4 ms copying back 1.0 MB), 4200 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; busy",
+                    "2026-12-08T02:40:20Z INFO larp_gpu::host:   card memory, the system's count: the card's own in use 7800 MB of a budget of 11228 MB, the PC's shared with the card in use 1516 MB of 77816 MB",
+                    "2026-12-08T02:41:20Z INFO larp_gpu::host: 17.2 fps, 58.1 ms/frame (10.3 ms preparing: copies 4.0 ms 18.0 MB; 38.5 ms on the GPU; 0.4 ms copying back 1.0 MB), 4200 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; busy",
+                    "2026-12-08T02:41:20Z INFO larp_gpu::host:   card memory, the system's count: the card's own in use 7800 MB of a budget of 11228 MB, the PC's shared with the card in use 1556 MB of 77816 MB",
+                    "2026-12-08T02:41:20Z INFO larp_gpu::shadow: memory: process 11550 MB private and resident; host copies of title memory 10 alive 200 MB; placed textures kept 50; snapshot buffers kept 4 MB; submissions started and not finished 1; objects waiting for one to finish 15",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            comp = presentmon.compare_runs(bdir, hdir)
+            self.assertTrue(comp["ok"])
+            self.assertEqual(len(comp["scenes"]), 4)
+            pl = comp["play_log"]
+            self.assertTrue(pl["present"])
+            self.assertAlmostEqual(pl["delta"]["prep_3d_med_ms"], 2.8, places=2)
+            # Base non_prep = 47.0 - 7.5 = 39.5; Head non_prep = 57.0 - 10.3 = 46.7 -> delta +7.2
+            self.assertAlmostEqual(pl["decomposition"]["base_non_prep_cpu_ms"], 39.5, places=2)
+            self.assertAlmostEqual(pl["decomposition"]["head_non_prep_cpu_ms"], 46.7, places=2)
+            self.assertAlmostEqual(pl["decomposition"]["delta_non_prep_cpu_ms"], 7.2, places=2)
+            codes = {f["code"] for f in pl["flags"]}
+            self.assertIn("SHARED_MEM_CREEP", codes)
+            self.assertIn("PREP_TIME_REGRESSION", codes)
+            self.assertIn("NON_PREP_CPU_REGRESSION", codes)
+            self.assertIn("OBJECTS_WAITING_SPIKE", codes)
+            self.assertIn("SHADER_CACHE_MISS", codes)
+            md = presentmon.format_compare_markdown(comp, base_label="Base", head_label="Head")
+            self.assertIn("non_prep_cpu", md)
+            self.assertIn("sunlit-noon", md)
+
+    def test_v030_bisect_and_ab_verdict_gating(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def mk_run(name: str, ft_ms: float, cpu_ms: float) -> Path:
+                d = root / name
+                d.mkdir(parents=True, exist_ok=True)
+                lines = ["CPUStartTime,FrameTime,CPUBusy,GPUBusy"]
+                for i in range(30):
+                    lines.append(f"{i * ft_ms:.3f},{ft_ms:.3f},{cpu_ms:.3f},35.0")
+                (d / "presentmon.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+                return d
+
+            base_d = mk_run("c0", 48.0, 46.0)
+            runs_map = {
+                "c0": str(base_d),
+                "c1": str(mk_run("c1", 48.0, 46.2)),
+                "c2": str(mk_run("c2", 58.0, 56.0)),
+                "c3": str(mk_run("c3", 59.0, 57.0)),
+                "c4": str(mk_run("c4", 60.0, 58.0)),
+            }
+
+            ab_keep = bisect.run_ab_compare(base_d, runs_map["c1"])
+            self.assertEqual(ab_keep["verdict"]["verdict"], "KEEP")
+            ab_hold = bisect.run_ab_compare(base_d, runs_map["c2"], out_dir=root / "ab_out")
+            self.assertEqual(ab_hold["verdict"]["verdict"], "HOLD")
+            self.assertTrue((root / "ab_out" / "ab_verdict.json").is_file())
+
+            res = bisect.bisect_builds(
+                ["c0", "c1", "c2", "c3", "c4"],
+                baseline_run=base_d,
+                runs_map=runs_map,
+                out_dir=root / "bi_out",
+            )
+            self.assertEqual(res["status"], "ISOLATED")
+            self.assertEqual(res["last_good"], "c1")
+            self.assertEqual(res["first_bad"], "c2")
+            self.assertTrue((root / "bi_out" / "bisect_verdict.json").is_file())
+
+    def test_v030_visual_diff_4x_nn_and_pr_package(self) -> None:
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bdir = root / "base_run"
+            hdir = root / "head_run"
+            (bdir / "captures").mkdir(parents=True)
+            (hdir / "captures").mkdir(parents=True)
+
+            base_arr = np.full((240, 320, 3), 60, dtype=np.uint8)
+            head_arr = base_arr.copy()
+            head_arr[80:120, 140:180, 0] = 220
+            b_img = bdir / "captures" / "frame-001.png"
+            h_img = hdir / "captures" / "frame-001.png"
+            Image.fromarray(base_arr, mode="RGB").save(b_img)
+            Image.fromarray(head_arr, mode="RGB").save(h_img)
+
+            same_m = visual_diff.compute_image_metrics(b_img, b_img)
+            self.assertAlmostEqual(same_m["ssim"], 1.0, places=5)
+            self.assertEqual(same_m["psnr_db"], 99.99)
+
+            out_crop = root / "diff_4x.png"
+            crop_res = visual_diff.render_zoomed_diff_crop(b_img, h_img, out_crop, crop_size=64, zoom=4)
+            self.assertTrue(crop_res["ok"])
+            self.assertLess(crop_res["metrics"]["ssim"], 1.0)
+            with Image.open(out_crop) as im:
+                self.assertEqual(im.size[0], 3 * 64 * 4 + 4 * 12)
+
+            with self.assertRaises(ValueError):
+                visual_diff.package_pr_evidence(bdir, hdir, REPO_ROOT / "bad-pr-ev")
+
+            ev = visual_diff.package_pr_evidence(bdir, hdir, root / "pr_ev", title="Test PR Evidence")
+            self.assertTrue(ev["ok"])
+            self.assertEqual(ev["crop_count"], 1)
+            self.assertTrue((root / "pr_ev" / "PR_EVIDENCE.md").is_file())
+
+    def test_v030_pr_watch_workers_mcp_and_dashboard(self) -> None:
+        import numpy as np
+        from PIL import Image
+
+        def fake_gh(args: list[str]) -> str:
+            if args[:2] == ["api", "user"]:
+                return "testuser"
+            if args[:2] == ["pr", "view"]:
+                num = int(args[2])
+                if num == 10:
+                    return json.dumps({
+                        "number": 10, "title": "PR 10", "state": "OPEN", "reviewDecision": "CHANGES_REQUESTED",
+                        "mergeable": "MERGEABLE", "updatedAt": "2026-12-08T02:00:00Z", "url": "https://example.invalid/10",
+                        "comments": [{"author": {"login": "testuser"}, "createdAt": "2026-12-08T01:00:00Z", "body": "updated"}],
+                        "reviews": [{"author": {"login": "reviewer"}, "state": "CHANGES_REQUESTED", "submittedAt": "2026-12-08T02:00:00Z", "body": "fix nit"}],
+                    })
+                return json.dumps({
+                    "number": 11, "title": "PR 11", "state": "CLOSED", "reviewDecision": "",
+                    "mergeable": "UNKNOWN", "updatedAt": "2026-12-08T04:00:00Z", "url": "https://example.invalid/11",
+                    "comments": [
+                        {"author": {"login": "testuser"}, "createdAt": "2026-12-08T01:00:00Z", "body": "audit"},
+                        {"author": {"login": "other"}, "createdAt": "2026-12-08T04:00:00Z", "body": "reopen please"},
+                    ],
+                    "reviews": [],
+                })
+            return "[]"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pw = pr_watch.check_pr_watch(
+                repo="example/repo",
+                items=[{"kind": "pr", "number": 10}, {"kind": "pr", "number": 11}],
+                state_path=root / "pw.json",
+                run_gh_fn=fake_gh,
+            )
+            self.assertEqual(pw["attention_count"], 2)
+            self.assertIn("CHANGES_REQUESTED", pw["items"][1]["reasons"] + pw["items"][0]["reasons"])
+
+            wpath = root / "workers.json"
+            wpath.write_text(json.dumps({
+                "workers": {
+                    "gpu0": {"kind": "local_gpu", "adapter": "0", "capabilities": ["non_dxr", "fsr"]},
+                    "offload1": {"kind": "ssh_offload", "ssh_host": "buildbox", "capabilities": ["cargo_xwin"]},
+                }
+            }), encoding="utf-8")
+            wl = workers.load_workers(wpath)
+            self.assertEqual(len(wl["workers"]), 2)
+            self.assertFalse(wl["workers"][1]["allow_game_run"])
+
+            # MCP stdio JSON-RPC checks (11 tools in 8..12)
+            init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.0")
+            list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            tool_names = [t["name"] for t in list_resp["result"]["tools"]]
+            self.assertGreaterEqual(len(tool_names), 8)
+            self.assertLessEqual(len(tool_names), 12)
+            self.assertEqual(len(tool_names), 11)
+            call_resp = mcp_server.handle_rpc_request({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "larp_qa_health", "arguments": {"workers_file": str(wpath)}},
+            })
+            self.assertFalse(call_resp["result"]["isError"])
+            health_data = json.loads(call_resp["result"]["content"][0]["text"])
+            self.assertEqual(health_data["tool_count"], 11)
+
+            # BenchCtrlV2 camera_settled + streaming_idle bits & warp_to_waypoint
+            import struct
+            raw = bytearray(copilot._BENCH_V2_SIZE)
+            struct.pack_into(
+                copilot._BENCH_V2_FMT, raw, 0,
+                copilot.BENCH_CTRL_MAGIC, 2, 5, (1 << 6) | (1 << 7) | (1 << 8), 1, 1,
+                0x1000, 10, 20, 30,
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0,
+                1.0, 2.0, 3.0, 1.0, 0.1, 1000.0, 60.0, 1.77,
+                100, 200, 0, 0, 2, 250, 1.0, 2.0, 3.0, 0.0, 43200.0, 1,
+            )
+            parsed = copilot.parse_bench_ctrl_v2(bytes(raw))
+            self.assertTrue(parsed["offsets_verified"])
+            self.assertTrue(parsed["camera_settled"])
+            self.assertTrue(parsed["streaming_idle"])
+
+            croot = root / "copilot"
+            ddir = root / "data"
+            copilot.save_waypoint("vista", croot, cam_pos=[12.0, -34.0, 5.5], yaw_deg=90.0, time_of_day="18:30")
+            wres = copilot.warp_to_waypoint("vista", croot, ddir, weather="CLEAR")
+            self.assertTrue(wres["ok"])
+            self.assertIn("teleport = 12.0000,-34.0000,5.5000,90.000", (ddir / "bench_mod.ini").read_text(encoding="utf-8"))
+
+            # New dashboard GET/POST endpoints
+            broot = root / "builds"
+            for rname, val in (("run-a", 40), ("run-b", 200)):
+                rdir = broot / "b1" / "runs" / rname
+                (rdir / "captures").mkdir(parents=True)
+                (rdir / "presentmon.csv").write_text("CPUStartTime,FrameTime,CPUBusy,GPUBusy\n0.0,20.0,6.0,14.0\n20.0,20.0,6.0,14.0\n", encoding="utf-8")
+                arr = np.full((64, 64, 3), val, dtype=np.uint8)
+                Image.fromarray(arr, mode="RGB").save(rdir / "captures" / "frame-001.png")
+
+            srv = dash_server.make_server(broot, copilot_dir=croot, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/visual-diff?base_build=b1&base_run=run-a&head_build=b1&head_run=run-b", timeout=5) as vd_res:
+                    vd_json = json.loads(vd_res.read().decode("utf-8"))
+                    self.assertTrue(vd_json["ok"])
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/visual-diff/image?base_build=b1&base_run=run-a&head_build=b1&head_run=run-b&zoom=4", timeout=5) as img_res:
+                    self.assertEqual(img_res.read(8), b"\x89PNG\r\n\x1a\n")
+                req_pkg = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/pr-package",
+                    data=json.dumps({"base_build": "b1", "base_run": "run-a", "head_build": "b1", "head_run": "run-b", "name": "bundle1"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_pkg, timeout=5) as pkg_res:
+                    pkg_json = json.loads(pkg_res.read().decode("utf-8"))
+                    self.assertTrue(pkg_json["ok"])
             finally:
                 srv.shutdown()
                 srv.server_close()
