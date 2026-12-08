@@ -1026,8 +1026,10 @@ class TestLarpQaStandalone(unittest.TestCase):
             with Image.open(out_crop) as im:
                 self.assertEqual(im.size[0], 3 * 64 * 4 + 4 * 12)
 
+            fake_repo = root / "fake_git_repo"
+            (fake_repo / ".git").mkdir(parents=True)
             with self.assertRaises(ValueError):
-                visual_diff.package_pr_evidence(bdir, hdir, REPO_ROOT / "bad-pr-ev")
+                visual_diff.package_pr_evidence(bdir, hdir, fake_repo / "bad-pr-ev")
 
             ev = visual_diff.package_pr_evidence(bdir, hdir, root / "pr_ev", title="Test PR Evidence")
             self.assertTrue(ev["ok"])
