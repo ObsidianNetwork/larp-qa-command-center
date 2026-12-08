@@ -1087,7 +1087,7 @@ class TestLarpQaStandalone(unittest.TestCase):
 
             # MCP stdio JSON-RPC checks (12 tools in 8..12)
             init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.6")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.7")
             list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
             self.assertGreaterEqual(len(tool_names), 8)

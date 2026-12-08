@@ -142,6 +142,46 @@ class TestAbaBracketAndBimodalGuard(unittest.TestCase):
             self.assertIsNotNone(mcp_data["aba"])
             self.assertEqual(mcp_data["verdict"]["verdict"], "KEEP")
 
+    def test_wave15_prep_shifted_off_title_threads_vs_strict_shared_hold(self) -> None:
+        base_comp = {
+            "ok": True,
+            "base": {"fps_mean": 22.0, "ft_p50_ms": 45.4, "cpu_busy_med_ms": 44.0, "gpu_busy_med_ms": 36.5},
+            "head": {"fps_mean": 28.5, "ft_p50_ms": 35.1, "cpu_busy_med_ms": 34.0, "gpu_busy_med_ms": 36.7},
+            "delta": {"ft_p50_ms": -10.3, "cpu_busy_med_ms": -10.0, "gpu_busy_med_ms": 0.2},
+            "scenes": {},
+            "play_log": {
+                "base": {"frame_3d": {"prep_3d_med_ms": 7.5}, "pipelines": {"shader_cache_misses": 0}},
+                "head": {"frame_3d": {"prep_3d_med_ms": 12.5}, "pipelines": {"shader_cache_misses": 0}},
+                "delta": {"prep_3d_med_ms": 5.0, "shared_3d_med_mb": 12.0, "shared_max_mb": 20.0},
+                "decomposition": {"delta_non_prep_cpu_ms": -15.0},
+            },
+            "warnings": [],
+        }
+
+        # 1. prep_3d up +5.0ms with larger net CPUBusy drop (-10.0ms) & higher FPS / lower ft_p50 (shared <= 64MB) -> KEEP + advisory
+        v_shift = bisect.evaluate_ab_verdict(base_comp)
+        self.assertEqual(v_shift["verdict"], "KEEP")
+        self.assertFalse(v_shift["hold"])
+        self.assertIn("PREP_SHIFTED_OFF_TITLE_THREADS", {w["code"] for w in v_shift["warnings"]})
+
+        # 2. prep_3d up +5.0ms without strictly larger net CPUBusy drop (flat or -3.0ms) -> strict HOLD
+        flat_cpu = json.loads(json.dumps(base_comp))
+        flat_cpu["head"]["cpu_busy_med_ms"] = 41.0
+        flat_cpu["delta"]["cpu_busy_med_ms"] = -3.0
+        v_flat = bisect.evaluate_ab_verdict(flat_cpu)
+        self.assertEqual(v_flat["verdict"], "HOLD")
+        self.assertTrue(v_flat["hold"])
+        self.assertTrue(any(r.startswith("prep_3d_med_delta=") for r in v_flat["reasons"]))
+
+        # 3. Even with PREP_SHIFTED_OFF_TITLE_THREADS, shared_3d_med_delta > +64.0 MB stays strict HOLD
+        shared_creep = json.loads(json.dumps(base_comp))
+        shared_creep["play_log"]["delta"]["shared_3d_med_mb"] = 189.0
+        v_shared = bisect.evaluate_ab_verdict(shared_creep)
+        self.assertEqual(v_shared["verdict"], "HOLD")
+        self.assertTrue(v_shared["hold"])
+        self.assertTrue(any(r.startswith("shared_3d_med_delta=") for r in v_shared["reasons"]))
+        self.assertIn("PREP_SHIFTED_OFF_TITLE_THREADS", {w["code"] for w in v_shared["warnings"]})
+
 
 if __name__ == "__main__":
     unittest.main()

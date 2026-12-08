@@ -33,6 +33,7 @@ class VerdictPolicy:
     max_prep_delta_ms: float = 0.5
     allow_prep_overlap_override: bool = True
     prep_overlap_min_gain_ratio: float = 2.0
+    allow_prep_shift_advisory: bool = True
     max_non_prep_cpu_delta_ms: float = 1.5
     max_shared_mb_delta: float = 64.0
     max_shared_peak_mb_delta: float = 256.0
@@ -118,6 +119,18 @@ def evaluate_ab_verdict(
             and float(d_gpu) < 0.0
             and scenes_ok
         )
+        fps_up = b_fps is not None and h_fps is not None and float(h_fps) > float(b_fps)
+        ft_down = d_ft_p50 is not None and float(d_ft_p50) < 0.0
+        fps_ok = b_fps is None or h_fps is None or float(h_fps) > float(b_fps)
+        ft_ok = d_ft_p50 is None or float(d_ft_p50) < 0.0
+        prep_shifted_off_title = (
+            pol.allow_prep_shift_advisory
+            and d_cpu is not None
+            and float(d_cpu) < -prep_val
+            and (fps_up or ft_down)
+            and fps_ok
+            and ft_ok
+        )
         if overlap_win:
             extra_warnings.append({
                 "code": "PREP_OVERLAP_NET_WIN",
@@ -125,6 +138,15 @@ def evaluate_ab_verdict(
                 "detail": (
                     f"prep_3d_med {prep_val:+.2f}ms offset by net win "
                     f"(ft_p50 {float(d_ft_p50):+.2f}ms, gpu_busy {float(d_gpu):+.2f}ms, prep_p95 non-regressing)"
+                ),
+            })
+        elif prep_shifted_off_title:
+            extra_warnings.append({
+                "code": "PREP_SHIFTED_OFF_TITLE_THREADS",
+                "severity": "info",
+                "detail": (
+                    f"prep_3d_med {prep_val:+.2f}ms shifted off title threads "
+                    f"(net CPUBusy {float(d_cpu):+.2f}ms, ft_p50 {d_ft_p50 if d_ft_p50 is not None else 'n/a'}ms)"
                 ),
             })
         else:
