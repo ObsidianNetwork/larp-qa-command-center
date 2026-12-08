@@ -1,4 +1,4 @@
-"""Pure-stdlib JSON-RPC 2.0 stdio MCP server for `larp-qa-command-center` (11 generic tools)."""
+"""Pure-stdlib JSON-RPC 2.0 stdio MCP server for `larp-qa-command-center` (12 generic tools)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from larp_qa import (
     triage,
     visual_diff,
     visual_gate,
+    voice_lint,
     workers,
 )
 
@@ -182,6 +183,19 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "larp_qa_copy_lint",
+        "description": "Check PR, release, or chat copy for AI slop, buzzwords, and optional schema_version=1 voice_rules.json profiles.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "path": {"type": "string"},
+                "profile": {"type": "string"},
+                "rules_path": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
@@ -339,6 +353,14 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None) -> dict[str, An
         if act == "fixture_list":
             return copilot.fixture_list(a["fixtures_dir"])
         raise ValueError(f"unsupported copilot action: {act!r}")
+    if name == "larp_qa_copy_lint":
+        prof = str(a.get("profile") or "pr_and_dev")
+        rp = a.get("rules_path")
+        if a.get("text") is not None:
+            return voice_lint.lint_text(str(a["text"]), profile=prof, rules_path=rp)
+        if a.get("path"):
+            return voice_lint.lint_file(a["path"], profile=prof, rules_path=rp)
+        raise ValueError("larp_qa_copy_lint requires 'text' or 'path'")
     raise ValueError(f"unknown tool: {name!r}")
 
 

@@ -20,6 +20,7 @@ from larp_qa import (
     triage,
     visual_diff,
     visual_gate,
+    voice_lint,
 )
 from larp_qa.dashboard import server as dash_server
 
@@ -160,7 +161,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_op.add_argument("--max-bytes", type=int, default=200_000)
     p_op.add_argument("--json", action="store_true")
 
-    sub.add_parser("mcp", help="Run stdlib JSON-RPC 2.0 stdio MCP server (11 tools)")
+    p_cl = sub.add_parser("copy-lint", help="Lint PR/release/Discord copy for AI slop and voice-profile compliance")
+    p_cl.add_argument("path", nargs="?", type=Path, default=None, help="Text or Markdown file to lint")
+    p_cl.add_argument("--text", default=None, help="Inline text to lint instead of a file")
+    p_cl.add_argument("--profile", default="pr_and_dev", help="Profile name (e.g. pr_and_dev, discord_player)")
+    p_cl.add_argument("--rules", type=Path, default=None, help="Optional schema_version=1 voice_rules.json")
+    p_cl.add_argument("--json", action="store_true")
+
+    sub.add_parser("mcp", help="Run stdlib JSON-RPC 2.0 stdio MCP server (12 tools)")
     return ap
 
 
@@ -303,6 +311,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "ops-summary":
         res = ops_summary.summarize_ops_log(args.ops_path, out_json=args.out, max_bytes=args.max_bytes)
         _emit(res, as_json=args.json, summary=f"ok={res['ok']} draws={res['counts']['draws']} dispatches={res['counts']['dispatches']} bytes={res['summary_bytes']}")
+        return 0 if res["ok"] else 1
+    if args.cmd == "copy-lint":
+        if args.text is not None:
+            res = voice_lint.lint_text(args.text, profile=args.profile, rules_path=args.rules)
+        elif args.path is not None:
+            res = voice_lint.lint_file(args.path, profile=args.profile, rules_path=args.rules)
+        else:
+            res = voice_lint.lint_text(sys.stdin.read(), profile=args.profile, rules_path=args.rules)
+        _emit(res, as_json=args.json, summary=f"ok={res['ok']} profile={res['profile']} issues={res['issue_count']}")
         return 0 if res["ok"] else 1
     if args.cmd == "mcp":
         return mcp_server.serve_stdio()

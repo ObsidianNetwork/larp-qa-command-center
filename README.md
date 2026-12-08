@@ -1,6 +1,6 @@
-# larp-qa-command-center (`v0.3.1`)
+# larp-qa-command-center (`v0.3.2`)
 
-Title-agnostic QA CLI, PresentMon 2.x before/after comparator, `play.log` CPU/memory telemetry parser (`prep` vs `non_prep_cpu_ms` & shared/VRAM creep), isolated `ab-compare` / `bisect` runner with `KEEP`/`HOLD` verdicts, 4x nearest-neighbor zoomed visual diff & outside-git PR evidence packager, upstream GitHub `pr-watch`, 11-tool pure-stdlib MCP server, and a 5-tab Obsidian Mission Control localhost dashboard designed for `larpcity/larp` PR verification.
+Title-agnostic QA CLI, PresentMon 2.x before/after comparator, `play.log` CPU/memory telemetry parser (`prep` vs `non_prep_cpu_ms` & shared/VRAM creep), isolated `ab-compare` / `bisect` runner with `KEEP`/`HOLD` verdicts, 4x nearest-neighbor zoomed visual diff & outside-git PR evidence packager, upstream GitHub `pr-watch`, clean-room `copy-lint`, 12-tool pure-stdlib MCP server, and a 5-tab Obsidian Mission Control localhost dashboard designed for `larpcity/larp` PR verification.
 
 ## 1-Click Localhost Dashboard
 
@@ -13,7 +13,7 @@ Title-agnostic QA CLI, PresentMon 2.x before/after comparator, `play.log` CPU/me
 # Opens on http://127.0.0.1:8765 (strict loopback-only; Host + same-origin POST + path-containment guards)
 ```
 
-### 5 Dashboard Tabs (`v0.3.1`)
+### 5 Dashboard Tabs (`v0.3.2`)
 1. **Builds & PR Watch** — Sealed `larp-seal.json` verifier (`SHA-256`, `mimalloc` policy, `shader-replace` count) plus cached/live upstream GitHub PR & issue review watcher (`larpcity/larp`) and worker/adapter topology panel.
 2. **Before / After Bench** — Interactive `GET /api/compare` baseline-vs-head PresentMon + `play.log` comparator (`p50`/`p90`/`p99`/`p999`/`ft_max`, `prep_3d_med_ms`, `non_prep_cpu_ms`, `gpu_wait_3d_med_ms`, steady/peak/creep `shared` & `card` MB, `KEEP`/`HOLD` verdict chips, SVG bar delta chart, and copy-paste Markdown PR table).
 3. **Visual Gate & Diff** — Numeric-sorted, boot-black-filtered Artifact `(A)`/`(B)`/`(C)` scores, thumbnail gallery with `10x` stretch toggle, and 4x nearest-neighbor zoomed side-by-side crop + `4x |delta|` heatmap + SSIM/PSNR diff viewer (`POST /api/visual-diff`).
@@ -65,12 +65,13 @@ python -B -m larp_qa.cli fixture-list --fixtures-root <fixtures-dir> --json
 # Automated visual regression gate (numeric sort, dark-frame skip, (A)/(B)/(C) scorers)
 python -B -m larp_qa.cli visual-gate <run-dir> --max-images 5 --json
 
-# Sealed build verification & pre-publish clean-room scrub check
+# Sealed build verification, clean-room scrub check & PR/release copy lint
 python -B -m larp_qa.cli seal-check <seal-dir> --mimalloc-policy allow --json
 python -B -m larp_qa.cli scrub-check . --json
+python -B -m larp_qa.cli copy-lint <notes.md> --profile pr_and_dev --json
 ```
 
-## Generic MCP Server (11 Stdio Tools)
+## Generic MCP Server (12 Stdio Tools)
 
 Start the pure-stdlib JSON-RPC 2.0 MCP server (`protocolVersion: "2024-11-05"`):
 
@@ -90,6 +91,7 @@ Exposed tools:
 - `larp_qa_inspect_passes`
 - `larp_qa_pr_watch`
 - `larp_qa_copilot_control`
+- `larp_qa_copy_lint`
 
 ## License
 

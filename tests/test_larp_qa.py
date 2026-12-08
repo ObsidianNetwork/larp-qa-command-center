@@ -1085,21 +1085,21 @@ class TestLarpQaStandalone(unittest.TestCase):
             self.assertEqual(len(wl["workers"]), 2)
             self.assertFalse(wl["workers"][1]["allow_game_run"])
 
-            # MCP stdio JSON-RPC checks (11 tools in 8..12)
+            # MCP stdio JSON-RPC checks (12 tools in 8..12)
             init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.1")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.2")
             list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
             self.assertGreaterEqual(len(tool_names), 8)
             self.assertLessEqual(len(tool_names), 12)
-            self.assertEqual(len(tool_names), 11)
+            self.assertEqual(len(tool_names), 12)
             call_resp = mcp_server.handle_rpc_request({
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": {"name": "larp_qa_health", "arguments": {"workers_file": str(wpath)}},
             })
             self.assertFalse(call_resp["result"]["isError"])
             health_data = json.loads(call_resp["result"]["content"][0]["text"])
-            self.assertEqual(health_data["tool_count"], 11)
+            self.assertEqual(health_data["tool_count"], 12)
 
             # BenchCtrlV2 camera_settled + streaming_idle bits & warp_to_waypoint
             import struct
@@ -1318,6 +1318,67 @@ class TestLarpQaStandalone(unittest.TestCase):
 
             # Keep numpy/PIL imported cleanly for synthetic capture helper checks
             _ = (Image, np)
+
+    def test_v032_copy_lint_and_external_rules_schema(self) -> None:
+        from larp_qa import voice_lint
+
+        # Built-in detectors catch AI slop without false-triggering clean PR copy
+        clean_pr = "Added PresentMon compare JSON export and 19 passing tests.\nSee `foo_bar.rs` and `--from-s 60`.\n"
+        res_clean = voice_lint.lint_text(clean_pr, profile="pr_and_dev")
+        self.assertTrue(res_clean["ok"])
+        self.assertEqual(res_clean["issue_count"], 0)
+
+        sloppy = (
+            "Great question! Not just a patch — it's a seamless upgrade — really!\n"
+            "- **Highlight:** Let us delve into robust synergy.\n"
+        )
+        res_slop = voice_lint.lint_text(sloppy, profile="pr_and_dev")
+        self.assertFalse(res_slop["ok"])
+        cats = set(res_slop["counts_by_category"])
+        self.assertTrue({"em_dash_spam", "colon_bold_bullet_wall", "contrast_cliche", "ai_buzzword", "filler_opener"}.issubset(cats))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rules_file = root / "rules.json"
+            rules_file.write_text(json.dumps({
+                "schema_version": 1,
+                "profiles": {
+                    "discord_player": {"max_chars": 80, "jargon_firewall": True, "require_au_english": False},
+                    "obsidian_brand": {"max_chars": None, "jargon_firewall": False, "require_au_english": True},
+                },
+                "buzzwords": [{"word": "synergy", "replacement": "fit"}],
+                "filler_phrases": [{"phrase": "Bottom line:", "replacement": ""}],
+                "us_to_au_spellings": {"color": "colour"},
+                "banned_scale_claims": [{"pattern": "99\\.99%\\s*uptime", "reason": "unverified"}],
+            }), encoding="utf-8")
+
+            bad_discord = root / "chat.txt"
+            bad_discord.write_text("Bottom line: check host_config.rs and SOME_FLAG_VAR; synergy across more than eighty chars here!", encoding="utf-8")
+            res_ext = voice_lint.lint_file(bad_discord, profile="discord_player", rules_path=rules_file)
+            self.assertFalse(res_ext["ok"])
+            ext_cats = set(res_ext["counts_by_category"])
+            self.assertTrue({"filler_opener", "jargon_firewall", "max_chars_exceeded", "ai_buzzword"}.issubset(ext_cats))
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["copy-lint", "--text", "Clean release notes.", "--profile", "pr_and_dev", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(buf.getvalue())["ok"])
+
+            mcp_res = mcp_server.handle_rpc_request({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "larp_qa_copy_lint",
+                    "arguments": {"text": "Custom color themes with 99.99% uptime.", "profile": "obsidian_brand", "rules_path": str(rules_file)},
+                },
+            })
+            self.assertFalse(mcp_res["result"]["isError"])
+            mcp_json = json.loads(mcp_res["result"]["content"][0]["text"])
+            self.assertFalse(mcp_json["ok"])
+            self.assertIn("au_spelling", mcp_json["counts_by_category"])
+            self.assertIn("banned_scale_claim", mcp_json["counts_by_category"])
 
 
 if __name__ == "__main__":
