@@ -1784,6 +1784,47 @@ class TestLarpQaStandalone(unittest.TestCase):
             self.assertEqual(runs[0]["build"], "flat-build-1")
             self.assertEqual(runs[0]["verdict"], "PASS")
 
+    def test_triage_ignores_advisor_0x887a0005_while_catching_runtime_crashes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Startup [advisor] lines mentioning 0x887A0005 / DXGI_ERROR_DEVICE_REMOVED must NOT fail triage
+            r_adv = root / "advisor-only"
+            r_adv.mkdir()
+            (r_adv / "play.log").write_text(
+                "\n".join([
+                    "nvidia         shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)",
+                    "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).",
+                    "[advisor] Fix once from an Administrator PowerShell: larp.exe nv-profile --mb 2048",
+                    "2026-12-08T11:20:59Z WARN larp::advisor: [advisor] Note: DXGI_ERROR_DEVICE_REMOVED breadcrumb_op=31 example.",
+                    "2026-12-08T11:21:05Z INFO larp_gpu::host: 60.0 fps, 16.7 ms/frame",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            res_adv = triage.triage_run(r_adv)
+            self.assertTrue(res_adv["ok"])
+            self.assertEqual(res_adv["verdict"], "PASS")
+            self.assertEqual(res_adv["crash_count"], 0)
+            self.assertEqual(res_adv["crash_signatures"], [])
+            self.assertEqual(res_adv["dred_breadcrumbs"], [])
+
+            # 2. Genuine runtime 0x887A0005 / DXGI_ERROR_DEVICE_REMOVED after [advisor] lines MUST still fail
+            r_real = root / "advisor-plus-real-crash"
+            r_real.mkdir()
+            (r_real / "play.log").write_text(
+                "\n".join([
+                    "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).",
+                    "2026-12-08T11:25:00Z ERROR larp_gpu::host: Present failed with 0x887A0005 breadcrumb_op=31",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            res_real = triage.triage_run(r_real)
+            self.assertFalse(res_real["ok"])
+            self.assertEqual(res_real["verdict"], "FAIL")
+            self.assertEqual(res_real["crash_count"], 1)
+            self.assertEqual(res_real["crash_signatures"], ["0x887A0005"])
+            self.assertEqual(res_real["dred_breadcrumbs"][0]["name"], "DISPATCHRAYS")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -64,10 +64,11 @@ def triage_run(run_dir: str | Path) -> dict[str, Any]:
     if play_log.is_file():
         for ln in play_log.read_text(encoding="utf-8", errors="replace").splitlines():
             clean = _ANSI_RE.sub("", ln).strip()
-            if not _ADVISORY_LINE_RE.search(clean):
-                m_cr = _CRASH_RE.search(clean)
-                if m_cr and len(crashes) < 10:
-                    crashes.append(m_cr.group(0))
+            if _ADVISORY_LINE_RE.search(clean):
+                continue
+            m_cr = _CRASH_RE.search(clean)
+            if m_cr and len(crashes) < 10:
+                crashes.append(m_cr.group(0))
             for m_op in _DRED_OP_RE.finditer(clean):
                 code = int(m_op.group(1))
                 dred_ops.append({"code": code, "name": decode_dred_op(code)})
