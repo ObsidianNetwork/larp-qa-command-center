@@ -31,8 +31,10 @@ def _screenshot_sort_key(path: Path) -> tuple[int, int, str]:
 
 
 def find_run_screenshots(run_dir: str | Path) -> list[Path]:
-    """Discover captured PNG screenshots in numeric frame order."""
+    """Discover captured PNG screenshots in numeric frame order (or accept a single PNG file)."""
     rdir = Path(run_dir)
+    if rdir.is_file():
+        return [rdir] if rdir.suffix.lower() == ".png" else []
     for sub in ("captures", "frames", "window-pictures"):
         d = rdir / sub
         if d.is_dir():

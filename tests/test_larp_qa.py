@@ -99,6 +99,9 @@ class TestLarpQaStandalone(unittest.TestCase):
             self.assertEqual(sc["max_strict_black_tiles"], 4)
             self.assertGreater(sc["max_speckle_per_mp_20"], 0.0)
             self.assertGreater(sc["max_banding_step_ge2_per_1k"], 0.0)
+            sc_single = visual_gate.score_run_artifacts(cap / "frame-3610.png", max_images=5)
+            self.assertTrue(sc_single["present"])
+            self.assertEqual(sc_single["scored_count"], 1)
 
     def test_triage_dred_and_telemetry(self) -> None:
         with tempfile.TemporaryDirectory() as td:
