@@ -1,6 +1,6 @@
-# larp-qa-command-center (`v0.3.8`)
+# larp-qa-command-center (`v0.3.9`)
 
-Title-agnostic QA CLI, PresentMon 2.x & Linux MangoHud CSV before/after comparator (with auto steady-3D phase-split windowing), `play.log` CPU/memory telemetry parser (`prep` vs `non_prep_cpu_ms` & shared/VRAM creep), isolated `ab-compare` (with optional `A-B-A` bimodal control bracket) / `bisect` runner with `KEEP`/`HOLD`/`INCONCLUSIVE` verdicts, 4x nearest-neighbor zoomed visual diff & outside-git PR evidence packager, upstream GitHub `pr-watch`, clean-room `copy-lint`, 12-tool pure-stdlib MCP server, and a 5-tab Obsidian Mission Control localhost dashboard designed for `larpcity/larp` PR verification.
+Title-agnostic QA CLI, PresentMon 2.x & Linux MangoHud CSV before/after comparator (with auto steady-3D phase-split windowing), `play.log` CPU/memory telemetry parser (`prep` vs `non_prep_cpu_ms`, `PREP_SHIFTED_OFF_TITLE_THREADS` & symmetric `NON_PREP_ARITHMETIC_SHIFT` advisories, and shared/VRAM creep), isolated `ab-compare` (with optional `A-B-A` bimodal control bracket) / `bisect` runner with `KEEP`/`HOLD`/`INCONCLUSIVE` verdicts, 4x nearest-neighbor zoomed visual diff & outside-git PR evidence packager, upstream GitHub `pr-watch`, clean-room `copy-lint`, 12-tool pure-stdlib MCP server, and a 5-tab Obsidian Mission Control localhost dashboard designed for `larpcity/larp` PR verification.
 
 ## 1-Click Localhost Dashboard
 
@@ -13,7 +13,7 @@ Title-agnostic QA CLI, PresentMon 2.x & Linux MangoHud CSV before/after comparat
 # Opens on http://127.0.0.1:8765 (strict loopback-only; Host + same-origin POST + path-containment guards)
 ```
 
-### 5 Dashboard Tabs (`v0.3.8`)
+### 5 Dashboard Tabs (`v0.3.9`)
 1. **Builds & PR Watch** — Sealed `larp-seal.json` verifier (`SHA-256`, `mimalloc` policy, `shader-replace` count) plus cached/live upstream GitHub PR & issue review watcher (`larpcity/larp`) and worker/adapter topology panel.
 2. **Before / After Bench** — Interactive `GET /api/compare` (`from_s`, `to_s`, and `Auto Steady-3D` phase-split windowing) baseline-vs-head PresentMon/MangoHud + `play.log` comparator (`p50`/`p90`/`p99`/`p999`/`ft_max`, `prep_3d_med_ms`, `non_prep_cpu_ms`, `gpu_wait_3d_med_ms`, MangoHud GPU/VRAM/load telemetry, `PHASE_BLEND_DETECTED` alerts, steady/peak/creep `shared` & `card` MB, `KEEP`/`HOLD` verdict chips, SVG bar delta chart, and copy-paste Markdown PR table).
 3. **Visual Gate & Diff** — Numeric-sorted, boot-black-filtered Artifact `(A)`/`(B)`/`(C)` scores, thumbnail gallery with `10x` stretch toggle, and 4x nearest-neighbor zoomed side-by-side crop + `4x |delta|` heatmap + SSIM/PSNR diff viewer (`POST /api/visual-diff`).

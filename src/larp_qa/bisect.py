@@ -34,6 +34,7 @@ class VerdictPolicy:
     allow_prep_overlap_override: bool = True
     prep_overlap_min_gain_ratio: float = 2.0
     allow_prep_shift_advisory: bool = True
+    allow_non_prep_arithmetic_advisory: bool = True
     max_non_prep_cpu_delta_ms: float = 1.5
     max_shared_mb_delta: float = 64.0
     max_shared_peak_mb_delta: float = 256.0
@@ -71,19 +72,23 @@ def evaluate_ab_verdict(
     extra_warnings: list[dict[str, Any]] = list(comp.get("warnings") or [])
     b, h, d = comp["base"], comp["head"], comp["delta"]
 
+    fps_regressed = False
     b_fps = b.get("fps_mean")
     h_fps = h.get("fps_mean")
     if b_fps and h_fps is not None and b_fps > 0:
         drop_pct = 100.0 * (float(b_fps) - float(h_fps)) / float(b_fps)
         if drop_pct > pol.max_fps_drop_pct:
+            fps_regressed = True
             reasons.append(f"fps_drop_pct={drop_pct:.2f}% > {pol.max_fps_drop_pct:.1f}%")
 
     d_cpu = d.get("cpu_busy_med_ms")
     if d_cpu is not None and float(d_cpu) > pol.max_cpu_busy_delta_ms:
         reasons.append(f"cpu_busy_delta={float(d_cpu):+.2f}ms > {pol.max_cpu_busy_delta_ms:+.2f}ms")
 
+    gpu_regressed = False
     d_gpu = d.get("gpu_busy_med_ms")
     if d_gpu is not None and float(d_gpu) > pol.max_gpu_busy_delta_ms:
+        gpu_regressed = True
         reasons.append(f"gpu_busy_delta={float(d_gpu):+.2f}ms > {pol.max_gpu_busy_delta_ms:+.2f}ms")
 
     pl = comp.get("play_log") or {}
@@ -154,7 +159,30 @@ def evaluate_ab_verdict(
 
     d_non_prep = dec.get("delta_non_prep_cpu_ms")
     if d_non_prep is not None and float(d_non_prep) > pol.max_non_prep_cpu_delta_ms:
-        reasons.append(f"non_prep_cpu_delta={float(d_non_prep):+.2f}ms > {pol.max_non_prep_cpu_delta_ms:+.2f}ms")
+        non_prep_val = float(d_non_prep)
+        prep_drop_explains = (
+            pol.allow_non_prep_arithmetic_advisory
+            and d_prep is not None
+            and float(d_prep) <= -pol.max_prep_delta_ms
+            and d_cpu is not None
+            and float(d_cpu) <= pol.max_cpu_busy_delta_ms
+            and abs(float(d_prep)) > max(0.0, float(d_cpu))
+            and (non_prep_val + float(d_prep)) <= pol.max_cpu_busy_delta_ms
+            and not fps_regressed
+            and not gpu_regressed
+        )
+        if prep_drop_explains:
+            extra_warnings.append({
+                "code": "NON_PREP_ARITHMETIC_SHIFT",
+                "severity": "info",
+                "detail": (
+                    f"non_prep_cpu {non_prep_val:+.2f}ms is arithmetic shift from faster prep_3d_med "
+                    f"({float(d_prep):+.2f}ms) with non-regressing CPUBusy ({float(d_cpu):+.2f}ms), "
+                    f"GPUBusy ({d_gpu if d_gpu is not None else 'n/a'}ms), and FPS"
+                ),
+            })
+        else:
+            reasons.append(f"non_prep_cpu_delta={non_prep_val:+.2f}ms > {pol.max_non_prep_cpu_delta_ms:+.2f}ms")
 
     d_shared_med = pd.get("shared_3d_med_mb")
     d_shared_max = pd.get("shared_max_mb")

@@ -182,6 +182,74 @@ class TestAbaBracketAndBimodalGuard(unittest.TestCase):
         self.assertTrue(any(r.startswith("shared_3d_med_delta=") for r in v_shared["reasons"]))
         self.assertIn("PREP_SHIFTED_OFF_TITLE_THREADS", {w["code"] for w in v_shared["warnings"]})
 
+    def test_wave17_non_prep_arithmetic_shift_advisory_vs_strict_holds(self) -> None:
+        base_comp = {
+            "ok": True,
+            "base": {"fps_mean": 40.0, "ft_p50_ms": 25.0, "cpu_busy_med_ms": 18.0, "gpu_busy_med_ms": 24.0},
+            "head": {"fps_mean": 40.2, "ft_p50_ms": 24.8, "cpu_busy_med_ms": 17.8, "gpu_busy_med_ms": 24.1},
+            "delta": {"ft_p50_ms": -0.2, "cpu_busy_med_ms": -0.2, "gpu_busy_med_ms": 0.1},
+            "scenes": {},
+            "play_log": {
+                "base": {"frame_3d": {"prep_3d_med_ms": 6.5}, "pipelines": {"shader_cache_misses": 0}},
+                "head": {"frame_3d": {"prep_3d_med_ms": 3.8}, "pipelines": {"shader_cache_misses": 0}},
+                "delta": {"prep_3d_med_ms": -2.7, "shared_3d_med_mb": 8.0, "shared_max_mb": 16.0},
+                "decomposition": {"delta_non_prep_cpu_ms": 2.5},
+            },
+            "warnings": [],
+        }
+
+        # 1. Arithmetic shift from faster prep_3d (-2.70ms) with flat/faster CPUBusy/GPUBusy/FPS -> KEEP + advisory
+        v_shift = bisect.evaluate_ab_verdict(base_comp)
+        self.assertEqual(v_shift["verdict"], "KEEP")
+        self.assertFalse(v_shift["hold"])
+        self.assertIn("NON_PREP_ARITHMETIC_SHIFT", {w["code"] for w in v_shift["warnings"]})
+
+        # 2. Genuine non-prep CPU slowdown with only tiny prep drop (-0.40ms) -> strict HOLD
+        tiny_prep = json.loads(json.dumps(base_comp))
+        tiny_prep["delta"]["cpu_busy_med_ms"] = 1.2
+        tiny_prep["head"]["cpu_busy_med_ms"] = 19.2
+        tiny_prep["play_log"]["delta"]["prep_3d_med_ms"] = -0.4
+        tiny_prep["play_log"]["decomposition"]["delta_non_prep_cpu_ms"] = 1.6
+        v_tiny = bisect.evaluate_ab_verdict(tiny_prep)
+        self.assertEqual(v_tiny["verdict"], "HOLD")
+        self.assertTrue(v_tiny["hold"])
+        self.assertTrue(any(r.startswith("non_prep_cpu_delta=") for r in v_tiny["reasons"]))
+
+        # 3. Genuine CPUBusy regression (+1.80ms) even with -2.70ms prep drop -> strict HOLD
+        cpu_reg = json.loads(json.dumps(base_comp))
+        cpu_reg["head"]["cpu_busy_med_ms"] = 19.8
+        cpu_reg["delta"]["cpu_busy_med_ms"] = 1.8
+        cpu_reg["play_log"]["decomposition"]["delta_non_prep_cpu_ms"] = 4.5
+        v_cpu = bisect.evaluate_ab_verdict(cpu_reg)
+        self.assertEqual(v_cpu["verdict"], "HOLD")
+        self.assertTrue(any(r.startswith("cpu_busy_delta=") for r in v_cpu["reasons"]))
+        self.assertTrue(any(r.startswith("non_prep_cpu_delta=") for r in v_cpu["reasons"]))
+
+        # 4. GPU or FPS regression alongside -2.70ms prep drop -> strict HOLD without NON_PREP_ARITHMETIC_SHIFT
+        gpu_reg = json.loads(json.dumps(base_comp))
+        gpu_reg["head"]["gpu_busy_med_ms"] = 26.0
+        gpu_reg["delta"]["gpu_busy_med_ms"] = 2.0
+        v_gpu = bisect.evaluate_ab_verdict(gpu_reg)
+        self.assertEqual(v_gpu["verdict"], "HOLD")
+        self.assertTrue(any(r.startswith("gpu_busy_delta=") for r in v_gpu["reasons"]))
+        self.assertNotIn("NON_PREP_ARITHMETIC_SHIFT", {w["code"] for w in v_gpu["warnings"]})
+
+        fps_reg = json.loads(json.dumps(base_comp))
+        fps_reg["head"]["fps_mean"] = 36.0
+        v_fps = bisect.evaluate_ab_verdict(fps_reg)
+        self.assertEqual(v_fps["verdict"], "HOLD")
+        self.assertTrue(any(r.startswith("fps_drop_pct=") for r in v_fps["reasons"]))
+        self.assertNotIn("NON_PREP_ARITHMETIC_SHIFT", {w["code"] for w in v_fps["warnings"]})
+
+        # 5. shared_3d_med_delta > +64.0 MB remains strict HOLD even when arithmetic shift advisory fires
+        shared_reg = json.loads(json.dumps(base_comp))
+        shared_reg["play_log"]["delta"]["shared_3d_med_mb"] = 70.0
+        v_shared = bisect.evaluate_ab_verdict(shared_reg)
+        self.assertEqual(v_shared["verdict"], "HOLD")
+        self.assertTrue(v_shared["hold"])
+        self.assertTrue(any(r.startswith("shared_3d_med_delta=") for r in v_shared["reasons"]))
+        self.assertIn("NON_PREP_ARITHMETIC_SHIFT", {w["code"] for w in v_shared["warnings"]})
+
 
 if __name__ == "__main__":
     unittest.main()
