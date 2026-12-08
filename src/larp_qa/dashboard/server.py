@@ -293,6 +293,9 @@ def make_server(
                 "pr_watch": "GET /api/pr-watch",
                 "pr_watch_refresh": "POST /api/pr-watch/refresh",
                 "visual_inbox": "GET /api/visual-inbox",
+                "visual_inbox_create": "POST /api/visual-inbox",
+                "visual_inbox_annotate": "POST /api/visual-inbox/annotate",
+                "visual_inbox_image": "GET /api/visual-inbox/image",
                 "visual_gate": "GET /api/visual",
                 "passes": "GET /api/passes",
                 "events": "GET /api/events",
@@ -701,8 +704,26 @@ def make_server(
                 return
             if p == "/api/pr-watch/refresh":
                 repo = str(body.get("repo") or "larpcity/larp").strip()
+                raw_pr = body.get("pr")
+                items: list[dict[str, Any]] | None = None
+                save_state = True
+                if raw_pr is not None:
+                    try:
+                        if isinstance(raw_pr, bool):
+                            raise ValueError("bool")
+                        pr_num = int(raw_pr)
+                        if pr_num <= 0 or isinstance(raw_pr, float):
+                            raise ValueError("range")
+                    except (TypeError, ValueError):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "pr must be a positive integer"})
+                        return
+                    items = [{"kind": "pr", "number": pr_num}]
+                    save_state = False
                 try:
-                    self._send_json(HTTPStatus.OK, pr_watch.check_pr_watch(repo=repo))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        pr_watch.check_pr_watch(repo=repo, items=items, save_state=save_state),
+                    )
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             elif p == "/api/copy-lint":

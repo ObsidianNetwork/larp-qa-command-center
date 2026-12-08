@@ -160,6 +160,7 @@ def check_pr_watch(
     state_path: str | Path | None = None,
     self_login: str | None = None,
     run_gh_fn: Callable[[list[str]], str] | None = None,
+    save_state: bool = True,
 ) -> dict[str, Any]:
     """Inspect tracked PRs/issues and highlight those requiring attention or reply."""
     gh_fn = run_gh_fn or _run_gh
@@ -190,11 +191,12 @@ def check_pr_watch(
         "attention": attention,
         "items": results,
     }
-    try:
-        spath.parent.mkdir(parents=True, exist_ok=True)
-        spath.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
-    except OSError:
-        pass
+    if save_state:
+        try:
+            spath.parent.mkdir(parents=True, exist_ok=True)
+            spath.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
+        except OSError:
+            pass
     return payload
 
 

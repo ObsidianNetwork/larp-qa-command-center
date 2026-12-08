@@ -1090,7 +1090,7 @@ class TestLarpQaStandalone(unittest.TestCase):
 
             # MCP stdio JSON-RPC checks (12 tools in 8..12)
             init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.4.1")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.4.2")
             list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
             self.assertGreaterEqual(len(tool_names), 8)
@@ -2080,7 +2080,7 @@ class TestLarpQaStandalone(unittest.TestCase):
                     mf = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(mf["schema_version"], 1)
                 self.assertEqual(mf["name"], "larp-qa-command-center")
-                self.assertEqual(mf["version"], "0.4.1")
+                self.assertEqual(mf["version"], "0.4.2")
                 self.assertEqual(mf["start_with"], "/api/agent/snapshot")
                 self.assertEqual(len(mf["tools"]), 12)
                 self.assertEqual(mf["endpoints"]["copy_lint"], "POST /api/copy-lint")
@@ -2106,6 +2106,77 @@ class TestLarpQaStandalone(unittest.TestCase):
                     urllib.request.urlopen(bad_req, timeout=5)
                 self.assertEqual(ctx.exception.code, 403)
             finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_v042_pr_watch_single_pr_filter_and_manifest_visual_inbox_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv = dash_server.make_server(root, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            orig_run_gh = pr_watch._run_gh
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/agent/manifest", timeout=5) as resp:
+                    mf = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(mf["tools"]), 12)
+                for key, expected in (
+                    ("visual_inbox", "GET /api/visual-inbox"),
+                    ("visual_inbox_create", "POST /api/visual-inbox"),
+                    ("visual_inbox_annotate", "POST /api/visual-inbox/annotate"),
+                    ("visual_inbox_image", "GET /api/visual-inbox/image"),
+                ):
+                    self.assertEqual(mf["endpoints"][key], expected)
+
+                def fake_gh(args: list[str]) -> str:
+                    if args[:2] == ["api", "user"]:
+                        return "Jordanmuss99\n"
+                    if args[:3] == ["pr", "view", "2910"]:
+                        return json.dumps({
+                            "number": 2910,
+                            "title": "feat(gpu/sampler): LARP_ANISO_16",
+                            "state": "OPEN",
+                            "reviewDecision": "APPROVED",
+                            "mergeable": "MERGEABLE",
+                            "updatedAt": "2026-12-08T14:24:17Z",
+                            "url": "https://example.invalid/2910",
+                            "comments": [],
+                            "reviews": [],
+                        })
+                    raise AssertionError(f"unexpected gh args for single-PR refresh: {args!r}")
+
+                pr_watch._run_gh = fake_gh  # type: ignore[assignment]
+
+                def post_refresh(payload: dict) -> tuple[int, dict]:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/pr-watch/refresh",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as r:
+                            return r.status, json.loads(r.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        return err.code, json.loads(err.read().decode("utf-8"))
+
+                st, res = post_refresh({"repo": "example/repo", "pr": 2910})
+                self.assertEqual(st, 200)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["total"], 1)
+                self.assertEqual(res["items"][0]["number"], 2910)
+
+                for bad_pr in (0, -3, True, "abc"):
+                    bst, bres = post_refresh({"repo": "example/repo", "pr": bad_pr})
+                    self.assertEqual(bst, 400)
+                    self.assertFalse(bres["ok"])
+
+                mcp_single = mcp_server.dispatch_tool("larp_qa_pr_watch", {"repo": "example/repo", "pr": 2910})
+                self.assertEqual(mcp_single["total"], 1)
+                self.assertEqual(mcp_single["items"][0]["number"], 2910)
+            finally:
+                pr_watch._run_gh = orig_run_gh  # type: ignore[assignment]
                 srv.shutdown()
                 srv.server_close()
 

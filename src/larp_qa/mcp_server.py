@@ -158,6 +158,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "repo": {"type": "string"},
+                "pr": {"type": "integer", "description": "Optional single PR number to inspect without overwriting cached full-repo state"},
                 "cached_only": {"type": "boolean"},
                 "state_path": {"type": "string"},
             },
@@ -331,7 +332,20 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None) -> dict[str, An
     if name == "larp_qa_pr_watch":
         if a.get("cached_only"):
             return pr_watch.load_cached_pr_watch(a.get("state_path"))
-        return pr_watch.check_pr_watch(repo=str(a.get("repo") or "larpcity/larp"), state_path=a.get("state_path"))
+        raw_pr = a.get("pr")
+        items = None
+        save_state = True
+        if raw_pr is not None:
+            if isinstance(raw_pr, bool) or int(raw_pr) <= 0:
+                raise ValueError("pr must be a positive integer")
+            items = [{"kind": "pr", "number": int(raw_pr)}]
+            save_state = False
+        return pr_watch.check_pr_watch(
+            repo=str(a.get("repo") or "larpcity/larp"),
+            items=items,
+            state_path=a.get("state_path"),
+            save_state=save_state,
+        )
     if name == "larp_qa_copilot_control":
         act = str(a["action"])
         if act == "read_pose":
