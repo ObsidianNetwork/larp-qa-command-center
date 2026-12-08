@@ -13,6 +13,7 @@ import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import threading
 from typing import Any
@@ -331,11 +332,21 @@ def make_server(
                 br = (qs.get("base_run") or [""])[0]
                 hb = (qs.get("head_build") or [""])[0]
                 hr = (qs.get("head_run") or [""])[0]
+                raw_to = (qs.get("to_s") or [""])[0].strip()
+                raw_auto = (qs.get("auto_3d") or ["0"])[0].strip().lower()
+                auto_3d = raw_auto in ("1", "true", "yes", "on")
                 try:
                     from_s = float((qs.get("from_s") or ["0"])[0])
+                    to_s = float(raw_to) if raw_to else None
                     stale_hours = float((qs.get("stale_hours") or ["2.0"])[0])
                 except ValueError:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid from_s or stale_hours"})
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid from_s, to_s, or stale_hours"})
+                    return
+                if not math.isfinite(from_s) or from_s < 0.0 or not math.isfinite(stale_hours):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "from_s must be finite and >= 0"})
+                    return
+                if to_s is not None and (not math.isfinite(to_s) or to_s <= from_s):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "to_s must be finite and > from_s"})
                     return
                 base_dir = _resolve_run(bb, br)
                 head_dir = _resolve_run(hb, hr)
@@ -343,7 +354,14 @@ def make_server(
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid base or head run"})
                     return
                 try:
-                    comp = presentmon.compare_runs(base_dir, head_dir, from_s=from_s, stale_control_hours=stale_hours)
+                    comp = presentmon.compare_runs(
+                        base_dir,
+                        head_dir,
+                        from_s=from_s,
+                        to_s=to_s,
+                        auto_3d=auto_3d,
+                        stale_control_hours=stale_hours,
+                    )
                     h_tri = triage.triage_run(head_dir)
                     pose_ok = bisect._load_batch_pose_ok(head_dir)
                     verdict = bisect.evaluate_ab_verdict(comp, head_triage=h_tri, pose_matched=pose_ok)

@@ -79,6 +79,7 @@ TOOLS: list[dict[str, Any]] = [
                 "head_path": {"type": "string"},
                 "from_s": {"type": "number"},
                 "to_s": {"type": "number"},
+                "auto_3d": {"type": "boolean"},
                 "include_markdown": {"type": "boolean"},
             },
         },
@@ -100,6 +101,9 @@ TOOLS: list[dict[str, Any]] = [
                 "out_dir": {"type": "string"},
                 "adapter": {"type": "string"},
                 "worker": {"type": "string"},
+                "from_s": {"type": "number"},
+                "to_s": {"type": "number"},
+                "auto_3d": {"type": "boolean"},
             },
         },
     },
@@ -241,6 +245,7 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None) -> dict[str, An
             a["head_path"],
             from_s=float(a.get("from_s") or 0.0),
             to_s=float(a["to_s"]) if a.get("to_s") is not None else None,
+            auto_3d=bool(a.get("auto_3d", False)),
         )
         verdict = bisect.evaluate_ab_verdict(comp)
         out: dict[str, Any] = {"ok": comp["ok"], "verdict": verdict, "compare": comp}
@@ -252,6 +257,9 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None) -> dict[str, An
             )
         return out
     if name == "larp_qa_bisect":
+        from_s = float(a.get("from_s") or 0.0)
+        to_s = float(a["to_s"]) if a.get("to_s") is not None else None
+        auto_3d = bool(a.get("auto_3d", False))
         commits = a.get("commits")
         if commits:
             return bisect.bisect_builds(
@@ -263,6 +271,9 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None) -> dict[str, An
                 out_dir=a.get("out_dir"),
                 adapter=a.get("adapter"),
                 worker=a.get("worker"),
+                from_s=from_s,
+                to_s=to_s,
+                auto_3d=auto_3d,
             )
         head_ref = a.get("head_ref") or next(iter((a.get("runs_map") or {}).values()), "")
         return bisect.run_ab_compare(
@@ -274,6 +285,9 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None) -> dict[str, An
             out_dir=a.get("out_dir"),
             adapter=a.get("adapter"),
             worker=a.get("worker"),
+            from_s=from_s,
+            to_s=to_s,
+            auto_3d=auto_3d,
         )
     if name == "larp_qa_visual_gate":
         return visual_gate.score_run_artifacts(a["run_dir"], max_images=int(a.get("max_images") or 5))

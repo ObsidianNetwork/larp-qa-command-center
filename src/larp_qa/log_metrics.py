@@ -121,6 +121,8 @@ def parse_play_log(run_or_log: str | Path, *, min_3d_draws: int = DEFAULT_3D_MIN
         return {"present": False, "path": None}
 
     in_3d = False
+    first_ts: float | None = None
+    first_3d_ts: float | None = None
     boot_frames: list[dict[str, float]] = []
     steady_frames: list[dict[str, float]] = []
     mem_load_card: list[float] = []
@@ -152,6 +154,8 @@ def parse_play_log(run_or_log: str | Path, *, min_3d_draws: int = DEFAULT_3D_MIN
         if not line:
             continue
         ts = _parse_ts(line)
+        if ts is not None and first_ts is None:
+            first_ts = ts
 
         m_ep_kv = _EPOCH_KV_RE.search(line)
         if m_ep_kv:
@@ -169,6 +173,8 @@ def parse_play_log(run_or_log: str | Path, *, min_3d_draws: int = DEFAULT_3D_MIN
             rec = {k: float(v) for k, v in m_f.groupdict().items()}
             if rec["draws"] >= float(min_3d_draws):
                 in_3d = True
+                if ts is not None and first_3d_ts is None:
+                    first_3d_ts = ts
                 steady_frames.append(rec)
             else:
                 if in_3d:
@@ -215,12 +221,18 @@ def parse_play_log(run_or_log: str | Path, *, min_3d_draws: int = DEFAULT_3D_MIN
                 pipeline_stats[k] = int(v)
 
     steady_shared_vals = [v for _, v in mem_3d_shared]
+    steady_3d_start_s = (
+        round(max(0.0, first_3d_ts - first_ts), 2)
+        if (first_ts is not None and first_3d_ts is not None)
+        else None
+    )
     return {
         "present": True,
         "path": str(log_path),
         "samples": {
             "boot_frames": len(boot_frames),
             "steady_3d_frames": len(steady_frames),
+            "steady_3d_start_s": steady_3d_start_s,
             "memory_samples": len(all_shared),
             "shadow_samples": len(proc_vals),
         },

@@ -29,14 +29,20 @@ _MANGOHUD_META_REQUIRED = frozenset({"os", "cpu", "gpu", "ram"})
 _MANGOHUD_HINT_COLS = frozenset({
     "frametime",
     "cpu_load",
+    "cpu_usage",
     "gpu_load",
+    "gpu_usage",
     "cpu_temp",
     "gpu_temp",
     "gpu_core_clock",
     "gpu_mem_clock",
     "gpu_vram_used",
+    "gpu_vram",
+    "vram_used",
+    "vram",
     "gpu_power",
     "ram_used",
+    "ram",
     "swap_used",
     "process_rss",
     "elapsed",
@@ -186,6 +192,13 @@ def find_presentmon_csv(run_or_csv: str | Path) -> Path:
     raise FileNotFoundError(f"no PresentMon or MangoHud CSV found for {p}")
 
 
+def _pick_col(col_idx: dict[str, int], *names: str) -> int | None:
+    for name in names:
+        if name in col_idx:
+            return col_idx[name]
+    return None
+
+
 def _load_mangohud_rows(
     reader: Any,
     headers: list[str],
@@ -205,12 +218,12 @@ def _load_mangohud_rows(
         return [], []
     elapsed_idx = col_idx.get("elapsed")
     aux_cols = {
-        "cpu_load": col_idx.get("cpu_load"),
-        "gpu_load": col_idx.get("gpu_load"),
-        "vram_raw": col_idx.get("gpu_vram_used") if "gpu_vram_used" in col_idx else col_idx.get("vram_used"),
-        "ram_raw": col_idx.get("ram_used"),
-        "gpu_temp": col_idx.get("gpu_temp"),
-        "gpu_power": col_idx.get("gpu_power"),
+        "cpu_load": _pick_col(col_idx, "cpu_load", "cpu_usage"),
+        "gpu_load": _pick_col(col_idx, "gpu_load", "gpu_usage"),
+        "vram_raw": _pick_col(col_idx, "gpu_vram_used", "vram_used", "vram", "gpu_vram"),
+        "ram_raw": _pick_col(col_idx, "ram_used", "ram"),
+        "gpu_temp": _pick_col(col_idx, "gpu_temp"),
+        "gpu_power": _pick_col(col_idx, "gpu_power"),
     }
 
     samples: list[tuple[float, float | None, dict[str, float | None]]] = []
@@ -516,11 +529,109 @@ def discover_scene_csvs(run_dir: str | Path) -> dict[str, Path]:
     return found
 
 
+_MH_DELTA_KEYS = (
+    "gpu_load_med_pct",
+    "cpu_load_med_pct",
+    "vram_used_mb_med",
+    "vram_used_mb_max",
+    "ram_used_mb_med",
+    "ram_used_mb_max",
+    "gpu_temp_med_c",
+    "gpu_power_med_w",
+)
+
+
+def _empty_phases() -> dict[str, Any]:
+    return {
+        "detected": False,
+        "method": "none",
+        "split_s": None,
+        "pre_3d": None,
+        "steady_3d": None,
+        "fps_ratio": None,
+    }
+
+
+def detect_phase_split(
+    rows: list[dict[str, float | None]],
+    *,
+    play_log_split_s: float | None = None,
+) -> dict[str, Any]:
+    """Detect a pre-3D/menu high-FPS phase followed by a sustained heavy-3D phase."""
+    out = _empty_phases()
+    if len(rows) < 20:
+        return out
+    s_start = float(rows[0].get("s") or 0.0)
+    s_end = float(rows[-1].get("s") or 0.0)
+    if (s_end - s_start) < 5.0:
+        return out
+
+    if play_log_split_s is not None and play_log_split_s >= 1.0 and s_start < play_log_split_s < s_end:
+        split_val = round(float(play_log_split_s), 2)
+        pre_sum = summarize_rows(rows, from_s=0.0, to_s=max(0.0, float(play_log_split_s) - 1e-4))
+        post_sum = summarize_rows(rows, from_s=float(play_log_split_s), to_s=None)
+        if pre_sum["frames"] >= 5 and post_sum["frames"] >= 5:
+            fps_ratio = round(float(pre_sum["fps_mean"] or 0.0) / max(float(post_sum["fps_mean"] or 0.0), 0.01), 2)
+            ft_ratio = float(post_sum["ft_p50_ms"] or 0.0) / max(float(pre_sum["ft_p50_ms"] or 0.0), 0.01)
+            return {
+                "detected": bool(fps_ratio >= 1.5 or ft_ratio >= 1.5),
+                "method": "play_log",
+                "split_s": split_val,
+                "pre_3d": pre_sum,
+                "steady_3d": post_sum,
+                "fps_ratio": fps_ratio,
+            }
+
+    bucket_map: dict[int, tuple[float, list[float]]] = {}
+    for r in rows:
+        ft = r.get("ft")
+        if ft is None or ft <= 0.0:
+            continue
+        s_val = float(r.get("s") or 0.0)
+        b_key = int(s_val)
+        if b_key not in bucket_map:
+            bucket_map[b_key] = (s_val, [float(ft)])
+        else:
+            bucket_map[b_key][1].append(float(ft))
+
+    buckets = [(first_s, float(st.median(fts))) for _, (first_s, fts) in sorted(bucket_map.items())]
+    if len(buckets) < 6:
+        return out
+
+    for k in range(3, len(buckets) - 2):
+        pre_med = float(st.median(b[1] for b in buckets[:k]))
+        win_med = float(st.median(b[1] for b in buckets[k : k + 3]))
+        post_med = float(st.median(b[1] for b in buckets[k:]))
+        if (
+            pre_med > 0.0
+            and buckets[k][1] >= 2.0 * pre_med
+            and win_med >= 2.5 * pre_med
+            and post_med >= 2.0 * pre_med
+            and post_med >= 25.0
+        ):
+            raw_split = float(buckets[k][0])
+            pre_sum = summarize_rows(rows, from_s=0.0, to_s=max(0.0, raw_split - 1e-4))
+            post_sum = summarize_rows(rows, from_s=raw_split, to_s=None)
+            if pre_sum["frames"] >= 5 and post_sum["frames"] >= 5:
+                fps_ratio = round(float(pre_sum["fps_mean"] or 0.0) / max(float(post_sum["fps_mean"] or 0.0), 0.01), 2)
+                return {
+                    "detected": True,
+                    "method": "frametime_transition",
+                    "split_s": round(raw_split, 2),
+                    "pre_3d": pre_sum,
+                    "steady_3d": post_sum,
+                    "fps_ratio": fps_ratio,
+                }
+            break
+    return out
+
+
 def summarize_run(
     run_or_csv: str | Path,
     *,
     from_s: float = 0.0,
     to_s: float | None = None,
+    auto_3d: bool = False,
 ) -> dict[str, Any]:
     """Summarize a single PresentMon / MangoHud CSV or multi-scene batch run directory."""
     p = Path(run_or_csv)
@@ -553,14 +664,43 @@ def summarize_run(
             overall["telemetry_source"] = overall_src
             if pooled_extras and "mangohud" in sources:
                 overall["mangohud"] = _summarize_mangohud_extras(pooled_rows, pooled_extras, first_meta, from_s=0.0, to_s=None)
+            overall["window"] = {"from_s": from_s, "to_s": to_s, "auto_3d": bool(auto_3d), "auto_3d_applied": False}
+            overall["phases"] = _empty_phases()
             overall["scene_count"] = len(scenes)
             overall["scenes"] = scenes
             return overall
     src, meta, rows, extras = _load_csv_bundle(p, collect_extras=True)
-    summary = summarize_rows(rows, from_s=from_s, to_s=to_s)
+    play_log_split_s: float | None = None
+    if p.is_dir() and log_metrics.find_play_log(p) is not None:
+        pl = log_metrics.parse_play_log(p)
+        raw_split = (pl.get("samples") or {}).get("steady_3d_start_s")
+        if raw_split is not None:
+            play_log_split_s = float(raw_split)
+
+    phase_info = detect_phase_split(rows, play_log_split_s=play_log_split_s)
+    eff_from_s = float(from_s)
+    auto_3d_applied = False
+    if (
+        auto_3d
+        and eff_from_s == 0.0
+        and to_s is None
+        and phase_info["split_s"] is not None
+        and (phase_info["detected"] or phase_info["method"] == "play_log")
+    ):
+        eff_from_s = float(phase_info["split_s"])
+        auto_3d_applied = True
+
+    summary = summarize_rows(rows, from_s=eff_from_s, to_s=to_s)
     summary["telemetry_source"] = src
     if src == "mangohud":
-        summary["mangohud"] = _summarize_mangohud_extras(rows, extras, meta, from_s=from_s, to_s=to_s)
+        summary["mangohud"] = _summarize_mangohud_extras(rows, extras, meta, from_s=eff_from_s, to_s=to_s)
+    summary["window"] = {
+        "from_s": eff_from_s,
+        "to_s": to_s,
+        "auto_3d": bool(auto_3d),
+        "auto_3d_applied": auto_3d_applied,
+    }
+    summary["phases"] = phase_info
     summary["scene_count"] = 0
     summary["scenes"] = {}
     return summary
@@ -599,18 +739,37 @@ def _infer_run_timestamp(path: Path) -> float | None:
     return max(mtimes) if mtimes else None
 
 
+def _compare_mangohud(base: dict[str, Any], head: dict[str, Any]) -> dict[str, Any]:
+    bm = base.get("mangohud") or {}
+    hm = head.get("mangohud") or {}
+    b_present = "mangohud" in base
+    h_present = "mangohud" in head
+    delta: dict[str, float | None] = {}
+    for k in _MH_DELTA_KEYS:
+        bv, hv = bm.get(k), hm.get(k)
+        delta[k] = round(float(hv) - float(bv), 1) if (bv is not None and hv is not None) else None
+    return {
+        "base_present": b_present,
+        "head_present": h_present,
+        "base": bm,
+        "head": hm,
+        "delta": delta,
+    }
+
+
 def compare_runs(
     base_path: str | Path,
     head_path: str | Path,
     *,
     from_s: float = 0.0,
     to_s: float | None = None,
+    auto_3d: bool = False,
     stale_control_hours: float = 2.0,
 ) -> dict[str, Any]:
-    """Compare before (`base_path`) vs after (`head_path`) PresentMon CSVs/batches and `play.log` metrics."""
+    """Compare before (`base_path`) vs after (`head_path`) PresentMon/MangoHud CSVs/batches and `play.log` metrics."""
     bp, hp = Path(base_path), Path(head_path)
-    base = summarize_run(bp, from_s=from_s, to_s=to_s)
-    head = summarize_run(hp, from_s=from_s, to_s=to_s)
+    base = summarize_run(bp, from_s=from_s, to_s=to_s, auto_3d=auto_3d)
+    head = summarize_run(hp, from_s=from_s, to_s=to_s, auto_3d=auto_3d)
     delta = _compute_delta(base, head)
 
     b_scenes = base.get("scenes") or {}
@@ -650,6 +809,25 @@ def compare_runs(
                 ),
             })
 
+    if not auto_3d and from_s == 0.0 and to_s is None:
+        for side_label, pm_sum in (("base", base), ("head", head)):
+            ph = pm_sum.get("phases") or {}
+            if ph.get("detected"):
+                pre = ph.get("pre_3d") or {}
+                st3 = ph.get("steady_3d") or {}
+                warnings.append({
+                    "code": "PHASE_BLEND_DETECTED",
+                    "severity": "warn",
+                    "side": side_label,
+                    "split_s": ph.get("split_s"),
+                    "method": ph.get("method"),
+                    "detail": (
+                        f"{side_label} blends pre-3D ({pre.get('fps_mean')} fps) and "
+                        f"steady-3D ({st3.get('fps_mean')} fps) across split_s={ph.get('split_s')}s "
+                        f"({ph.get('method')}); re-run with --from-s {ph.get('split_s')} or --auto-3d."
+                    ),
+                })
+
     for side_label, pm_sum, pl_sum in (("base", base, b_log), ("head", head, h_log)):
         if not pm_sum.get("frames") or not (isinstance(pl_sum, dict) and pl_sum.get("present")):
             continue
@@ -675,12 +853,22 @@ def compare_runs(
                 ),
             })
 
+    b_win = base.get("window") or {}
+    h_win = head.get("window") or {}
     return {
         "ok": base["frames"] > 0 and head["frames"] > 0,
-        "window": {"from_s": from_s, "to_s": to_s},
+        "window": {
+            "from_s": from_s,
+            "to_s": to_s,
+            "auto_3d": bool(auto_3d),
+            "base_from_s": b_win.get("from_s", from_s),
+            "head_from_s": h_win.get("from_s", from_s),
+            "auto_3d_applied": bool(b_win.get("auto_3d_applied") or h_win.get("auto_3d_applied")),
+        },
         "base": base,
         "head": head,
         "delta": delta,
+        "mangohud": _compare_mangohud(base, head),
         "scenes": scene_comps,
         "play_log": play_log_cmp,
         "control_age_hours": age_hours,
@@ -747,6 +935,30 @@ def format_compare_markdown(comp: dict[str, Any], *, base_label: str = "Base", h
             lines.append("")
             lines.append("**Auto-Flagged Alerts:** " + "; ".join(f"`{f['code']}` ({f['detail']})" for f in pl["flags"]))
 
+    mh = comp.get("mangohud") or {}
+    if mh.get("base_present") or mh.get("head_present"):
+        bmh, hmh, dmh = mh.get("base") or {}, mh.get("head") or {}, mh.get("delta") or {}
+        mh_rows = [
+            ("GPU Load med", "gpu_load_med_pct", "%"),
+            ("CPU Load med", "cpu_load_med_pct", "%"),
+            ("VRAM Used med", "vram_used_mb_med", " MB"),
+            ("VRAM Used max", "vram_used_mb_max", " MB"),
+            ("System RAM med", "ram_used_mb_med", " MB"),
+            ("System RAM max", "ram_used_mb_max", " MB"),
+            ("GPU Temp med", "gpu_temp_med_c", " C"),
+            ("GPU Power med", "gpu_power_med_w", " W"),
+        ]
+        if any(bmh.get(k) is not None or hmh.get(k) is not None for _, k, _ in mh_rows):
+            lines.extend([
+                "",
+                f"| MangoHud Telemetry | {base_label} | {head_label} | Delta |",
+                "|---|---:|---:|---:|",
+            ])
+            for title, key, unit in mh_rows:
+                lines.append(
+                    f"| {title} | {_fmt_val(bmh.get(key), unit)} | {_fmt_val(hmh.get(key), unit)} | {_fmt_delta(dmh.get(key), unit, 1)} |"
+                )
+
     if comp.get("warnings"):
         lines.append("")
         lines.append("**Warnings:** " + "; ".join(f"`{w['code']}` ({w['detail']})" for w in comp["warnings"]))
@@ -766,5 +978,12 @@ def format_compare_markdown(comp: dict[str, Any], *, base_label: str = "Base", h
                 f"{sb.get('cpu_busy_med_ms')} -> {sh.get('cpu_busy_med_ms')} ms | "
                 f"{sb.get('gpu_busy_med_ms')} -> {sh.get('gpu_busy_med_ms')} ms |"
             )
+
+    win = comp.get("window") or {}
+    if win.get("auto_3d_applied") or float(win.get("base_from_s") or 0) > 0 or float(win.get("head_from_s") or 0) > 0 or win.get("to_s") is not None:
+        to_part = f" to {win['to_s']}s" if win.get("to_s") is not None else "+"
+        mode_tag = "auto_3d" if win.get("auto_3d_applied") else "windowed"
+        lines.append("")
+        lines.append(f"_Window ({mode_tag}): base={win.get('base_from_s', 0)}s{to_part}, head={win.get('head_from_s', 0)}s{to_part}_")
 
     return "\n".join(lines) + "\n"

@@ -108,6 +108,9 @@
         <div class="bar card">
           <label>Baseline: <select id="cmp-base"></select></label>
           <label>Head: <select id="cmp-head"></select></label>
+          <label>From (s): <input id="cmp-from-s" type="number" min="0" step="1" placeholder="0" size="5" /></label>
+          <label>To (s): <input id="cmp-to-s" type="number" min="0" step="1" placeholder="end" size="5" /></label>
+          <label><input type="checkbox" id="cmp-auto-3d" /> Auto Steady-3D</label>
           <button id="cmp-btn" class="btn btn-primary" type="button">Compare Runs</button>
           <button id="copy-md-btn" class="btn btn-ghost" type="button">Copy PR Markdown</button>
           <button id="pkg-pr-btn" class="btn btn-ghost" type="button">Export PR Bundle</button>
@@ -116,13 +119,17 @@
         <div id="p99-badges" class="bar"></div>
         <div class="grid-2">
           <div class="card">
-            <div class="card-head"><h2>PresentMon Frame Pacing</h2></div>
+            <div class="card-head"><h2>PresentMon / MangoHud Frame Pacing</h2></div>
             <div id="cmp-table"></div>
           </div>
           <div class="card">
             <div class="card-head"><h2>play.log CPU &amp; Memory Decomposition</h2></div>
             <div id="cmp-log-table"></div>
           </div>
+        </div>
+        <div id="cmp-mh-card" class="card" hidden>
+          <div class="card-head"><h2>MangoHud GPU / VRAM / Load Telemetry</h2></div>
+          <div id="cmp-mh-table"></div>
         </div>
         <div class="card">
           <div class="card-head"><h2>4-Scene Batch Breakdown</h2></div>

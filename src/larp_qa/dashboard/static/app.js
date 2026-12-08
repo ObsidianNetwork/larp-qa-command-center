@@ -275,7 +275,17 @@ function renderCompareTables(payload, baseLabel, headLabel) {
       [`GPUBusy: ${fmtSigned(d.gpu_busy_med_ms, " ms")}`, (d.gpu_busy_med_ms ?? 0) > 1.5 ? "bad" : "ok"],
     ];
     for (const w of comp?.warnings || []) {
-      badgeList.push([`${w.code}${w.age_hours != null ? ` (${w.age_hours}h)` : ""}`, "warn"]);
+      const wDetail = w.split_s != null ? `${w.code} (split=${w.split_s}s)` : `${w.code}${w.age_hours != null ? ` (${w.age_hours}h)` : ""}`;
+      badgeList.push([wDetail, "warn"]);
+    }
+    const win = comp?.window || {};
+    if (win.auto_3d_applied) {
+      badgeList.push([`Auto 3D: base=${win.base_from_s ?? 0}s head=${win.head_from_s ?? 0}s`, "ok"]);
+    } else if ((win.from_s ?? 0) > 0 || win.to_s != null) {
+      badgeList.push([`Window: ${win.from_s ?? 0}s..${win.to_s != null ? `${win.to_s}s` : "end"}`, "sky"]);
+    }
+    if (b.telemetry_source === "mangohud" || h.telemetry_source === "mangohud") {
+      badgeList.push(["MangoHud", "sky"]);
     }
     const epFb = comp?.play_log?.diagnostics?.head?.epoch_mismatch_fallbacks;
     if (epFb != null && epFb > 0) {
@@ -314,6 +324,33 @@ function renderCompareTables(payload, baseLabel, headLabel) {
     "No play.log present in compared runs.",
   ));
 
+  const mh = comp.mangohud || {};
+  const bmh = mh.base || {}, hmh = mh.head || {}, dmh = mh.delta || {};
+  const mhSpecs = [
+    ["GPU Load med", "gpu_load_med_pct", "%", 1],
+    ["CPU Load med", "cpu_load_med_pct", "%", 1],
+    ["VRAM Used med", "vram_used_mb_med", " MB", 1],
+    ["VRAM Used max", "vram_used_mb_max", " MB", 1],
+    ["System RAM med", "ram_used_mb_med", " MB", 1],
+    ["System RAM max", "ram_used_mb_max", " MB", 1],
+    ["GPU Temp med", "gpu_temp_med_c", " C", 1],
+    ["GPU Power med", "gpu_power_med_w", " W", 1],
+  ];
+  const hasMh = Boolean((mh.base_present || mh.head_present) && mhSpecs.some(([, k]) => bmh[k] != null || hmh[k] != null));
+  const mhCard = document.getElementById("cmp-mh-card");
+  if (mhCard) mhCard.hidden = !hasMh;
+  const mhRows = hasMh ? mhSpecs.map(([label, key, unit, digits]) => [
+    label,
+    bmh[key] != null ? `${bmh[key]}${unit}` : "n/a",
+    hmh[key] != null ? `${hmh[key]}${unit}` : "n/a",
+    fmtSigned(dmh[key], unit, digits),
+  ]) : [];
+  setHost("cmp-mh-table", dataTable(
+    [{ label: "MangoHud Metric" }, { label: baseLabel, num: true }, { label: headLabel, num: true }, { label: "Delta", num: true }],
+    mhRows,
+    "No MangoHud VRAM/load columns in compared runs.",
+  ));
+
   const scRows = Object.entries(comp.scenes || {}).map(([sname, sc]) => [
     sname,
     `${sc.base.fps_mean} -> ${sc.head.fps_mean} (${fmtSigned(sc.delta.fps_mean)})`,
@@ -333,6 +370,11 @@ async function runCompare() {
   const h = parseRunVal(document.getElementById("cmp-head")?.value);
   if (!b.run || !h.run) return;
   const q = new URLSearchParams({ base_build: b.build, base_run: b.run, head_build: h.build, head_run: h.run });
+  const fromStr = document.getElementById("cmp-from-s")?.value.trim();
+  const toStr = document.getElementById("cmp-to-s")?.value.trim();
+  if (fromStr) q.set("from_s", fromStr);
+  if (toStr) q.set("to_s", toStr);
+  if (document.getElementById("cmp-auto-3d")?.checked) q.set("auto_3d", "1");
   const res = await fetch(`/api/compare?${q}`);
   const data = await res.json();
   if (!data.ok) {

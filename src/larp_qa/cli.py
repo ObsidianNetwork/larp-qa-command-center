@@ -40,6 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_b.add_argument("path", type=Path)
     p_b.add_argument("--from-s", type=float, default=0.0)
     p_b.add_argument("--to-s", type=float, default=None)
+    p_b.add_argument("--auto-3d", action="store_true", help="Automatically trim pre-3D/menu warmup phase")
     p_b.add_argument("--json", action="store_true")
 
     p_c = sub.add_parser("compare", help="Compare before vs after PresentMon 2.x CSVs/batches + play.log")
@@ -47,6 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_c.add_argument("--head", type=Path, required=True)
     p_c.add_argument("--from-s", type=float, default=0.0)
     p_c.add_argument("--to-s", type=float, default=None)
+    p_c.add_argument("--auto-3d", action="store_true", help="Automatically trim pre-3D/menu warmup phase")
     p_c.add_argument("--stale-hours", type=float, default=2.0)
     p_c.add_argument("--markdown", action="store_true")
     p_c.add_argument("--json", action="store_true")
@@ -65,6 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--adapter", default=None)
     p_ab.add_argument("--from-s", type=float, default=0.0)
     p_ab.add_argument("--to-s", type=float, default=None)
+    p_ab.add_argument("--auto-3d", action="store_true", help="Automatically trim pre-3D/menu warmup phase")
     p_ab.add_argument("--stale-hours", type=float, default=2.0)
     p_ab.add_argument("--json", action="store_true")
 
@@ -79,6 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bi.add_argument("--adapter", default=None)
     p_bi.add_argument("--from-s", type=float, default=0.0)
     p_bi.add_argument("--to-s", type=float, default=None)
+    p_bi.add_argument("--auto-3d", action="store_true", help="Automatically trim pre-3D/menu warmup phase")
     p_bi.add_argument("--stale-hours", type=float, default=2.0)
     p_bi.add_argument("--interleaved", action="store_true")
     p_bi.add_argument("--json", action="store_true")
@@ -177,7 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "bench":
-        res = presentmon.summarize_run(args.path, from_s=args.from_s, to_s=args.to_s)
+        res = presentmon.summarize_run(args.path, from_s=args.from_s, to_s=args.to_s, auto_3d=args.auto_3d)
         _emit(res, as_json=args.json, summary=f"frames={res['frames']} fps={res['fps_mean']} p99={res['ft_p99_ms']}ms p999={res['ft_p999_ms']}ms max={res['ft_max_ms']}ms")
         return 0 if res["frames"] > 0 else 1
     if args.cmd == "compare":
@@ -186,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
             args.head,
             from_s=args.from_s,
             to_s=args.to_s,
+            auto_3d=args.auto_3d,
             stale_control_hours=args.stale_hours,
         )
         if args.markdown:
@@ -208,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
             worker=args.worker,
             from_s=args.from_s,
             to_s=args.to_s,
+            auto_3d=args.auto_3d,
             stale_control_hours=args.stale_hours,
         )
         _emit(res, as_json=args.json, summary=f"verdict={res['verdict']['verdict']} reasons={res['verdict']['reasons']}")
@@ -226,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
             worker=args.worker,
             from_s=args.from_s,
             to_s=args.to_s,
+            auto_3d=args.auto_3d,
             stale_control_hours=args.stale_hours,
             interleaved=args.interleaved,
         )

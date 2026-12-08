@@ -473,6 +473,7 @@ def run_ab_compare(
     worker: str | None = None,
     from_s: float = 0.0,
     to_s: float | None = None,
+    auto_3d: bool = False,
     stale_control_hours: float = 2.0,
     policy: VerdictPolicy | None = None,
     runner_fn: Callable[..., Path] | None = None,
@@ -526,7 +527,14 @@ def run_ab_compare(
                 worker=worker,
             )
 
-    comp = presentmon.compare_runs(b_path, h_path, from_s=from_s, to_s=to_s, stale_control_hours=stale_control_hours)
+    comp = presentmon.compare_runs(
+        b_path,
+        h_path,
+        from_s=from_s,
+        to_s=to_s,
+        auto_3d=auto_3d,
+        stale_control_hours=stale_control_hours,
+    )
     h_triage = triage.triage_run(h_path) if h_path.is_dir() else None
     pose_ok = _load_batch_pose_ok(h_path) if h_path.is_dir() else None
     verdict = evaluate_ab_verdict(comp, policy=policy, head_triage=h_triage, pose_matched=pose_ok)
@@ -534,8 +542,22 @@ def run_ab_compare(
 
     aba_meta: dict[str, Any] | None = None
     if b2_path is not None:
-        comp_a2 = presentmon.compare_runs(b2_path, h_path, from_s=from_s, to_s=to_s, stale_control_hours=stale_control_hours)
-        comp_aa = presentmon.compare_runs(b_path, b2_path, from_s=from_s, to_s=to_s, stale_control_hours=stale_control_hours)
+        comp_a2 = presentmon.compare_runs(
+            b2_path,
+            h_path,
+            from_s=from_s,
+            to_s=to_s,
+            auto_3d=auto_3d,
+            stale_control_hours=stale_control_hours,
+        )
+        comp_aa = presentmon.compare_runs(
+            b_path,
+            b2_path,
+            from_s=from_s,
+            to_s=to_s,
+            auto_3d=auto_3d,
+            stale_control_hours=stale_control_hours,
+        )
         v2 = evaluate_ab_verdict(comp_a2, policy=policy, head_triage=h_triage, pose_matched=pose_ok)
         verdict, aba_meta = _evaluate_aba_bracket(comp, comp_a2, comp_aa, v1=verdict, v2=v2)
         md += _format_aba_markdown(aba_meta, a1_label=b_path.name, b_label=h_path.name, a2_label=b2_path.name)
@@ -601,6 +623,7 @@ def bisect_builds(
     worker: str | None = None,
     from_s: float = 0.0,
     to_s: float | None = None,
+    auto_3d: bool = False,
     stale_control_hours: float = 2.0,
     interleaved: bool = False,
     policy: VerdictPolicy | None = None,
@@ -657,6 +680,7 @@ def bisect_builds(
             worker=worker,
             from_s=from_s,
             to_s=to_s,
+            auto_3d=auto_3d,
             stale_control_hours=stale_control_hours,
             policy=policy,
         )

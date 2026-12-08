@@ -1087,7 +1087,7 @@ class TestLarpQaStandalone(unittest.TestCase):
 
             # MCP stdio JSON-RPC checks (12 tools in 8..12)
             init_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.7")
+            self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.8")
             list_resp = mcp_server.handle_rpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
             self.assertGreaterEqual(len(tool_names), 8)
@@ -1824,6 +1824,135 @@ class TestLarpQaStandalone(unittest.TestCase):
             self.assertEqual(res_real["crash_count"], 1)
             self.assertEqual(res_real["crash_signatures"], ["0x887A0005"])
             self.assertEqual(res_real["dred_breadcrumbs"][0]["name"], "DISPATCHRAYS")
+
+    def test_v038_phase_split_auto_3d_mangohud_markdown_and_dashboard_window(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            builds_root = root / "builds"
+            bdir = builds_root / "b1"
+            hdir = builds_root / "h1"
+            b_run = bdir / "runs" / "base_run"
+            h_run = hdir / "runs" / "head_run"
+            b_run.mkdir(parents=True)
+            h_run.mkdir(parents=True)
+
+            # 1. play.log with timestamped boot frames (0..4s) + steady-3D onset at +4.0s
+            (b_run / "play.log").write_text(
+                "\n".join([
+                    "2026-12-08T10:00:00Z INFO app: startup",
+                    "2026-12-08T10:00:02Z INFO frame: 60.0 fps, 16.67 ms/frame (1.0 ms preparing: copies 0.1 ms 1 MB; 12.0 ms on the GPU; 0.1 ms copying back 0 MB), 4 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions",
+                    "2026-12-08T10:00:04Z INFO frame: 0.82 fps, 1219.5 ms/frame (18.0 ms preparing: copies 1.0 ms 4 MB; 1100.0 ms on the GPU; 0.2 ms copying back 1 MB), 600 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            pl = log_metrics.parse_play_log(b_run)
+            self.assertAlmostEqual(pl["samples"]["steady_3d_start_s"], 4.0, places=2)
+
+            # PresentMon CSV matching play.log transition (4s of 60 FPS menu + 6s of heavy 3D)
+            def write_pm_phased(csv_p: Path, ft_3d_ms: float) -> None:
+                rows = ["CPUStartTimeInSeconds,FrameTime,CPUBusy,GPUBusy"]
+                for idx_f in range(80):
+                    rows.append(f"{idx_f * 0.05:.4f},16.67,2.0,10.0")
+                t = 4.0
+                for _ in range(10):
+                    rows.append(f"{t:.4f},{ft_3d_ms:.2f},30.0,{ft_3d_ms - 5.0:.2f}")
+                    t += ft_3d_ms / 1000.0
+                csv_p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            write_pm_phased(b_run / "presentmon.csv", 1000.0)
+            write_pm_phased(h_run / "presentmon.csv", 800.0)
+
+            pm_raw = presentmon.summarize_run(b_run)
+            self.assertTrue(pm_raw["phases"]["detected"])
+            self.assertEqual(pm_raw["phases"]["method"], "play_log")
+            self.assertAlmostEqual(pm_raw["phases"]["split_s"], 4.0, places=2)
+            self.assertGreater(pm_raw["fps_mean"], 5.0)  # blended menu inflates FPS
+
+            pm_auto = presentmon.summarize_run(b_run, auto_3d=True)
+            self.assertTrue(pm_auto["window"]["auto_3d_applied"])
+            self.assertAlmostEqual(pm_auto["fps_mean"], 1.0, places=2)
+
+            # 2. MangoHud CSV without play.log uses frametime_transition + column aliases (`vram`, `ram`, `gpu_usage`, `cpu_usage`)
+            mh_base = root / "mh_base"
+            mh_head = root / "mh_head"
+            mh_base.mkdir()
+            mh_head.mkdir()
+
+            def write_mh_phased(dir_p: Path, ft_3d_ms: float, vram_gb: float, gpu_pct: float) -> None:
+                lines = [
+                    "os,cpu,gpu,ram,kernel,driver,cpuscheduler",
+                    "Linux,Ryzen,RTX,32000000,6.12,565,scx",
+                    "fps,frametime,cpu_usage,gpu_usage,vram,ram,gpu_temp,gpu_power,elapsed",
+                ]
+                t_ns = 0
+                for _ in range(100):  # 5 seconds @ 50ms spacing (20ms ft) -> clean 5 x 1s pre-3D buckets
+                    lines.append(f"50.0,20.0,20.0,30.0,2.0,10.0,50,80,{t_ns}")
+                    t_ns += 50_000_000
+                for _ in range(8):  # heavy 3D regime
+                    lines.append(f"{1000.0 / ft_3d_ms:.2f},{ft_3d_ms:.2f},35.0,{gpu_pct:.1f},{vram_gb:.1f},14.0,68,260,{t_ns}")
+                    t_ns += int(ft_3d_ms * 1_000_000)
+                (dir_p / "mangohud.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            write_mh_phased(mh_base, 1219.5, 7.0, 95.0)
+            write_mh_phased(mh_head, 1000.0, 6.0, 92.0)
+
+            mh_blend = presentmon.compare_runs(mh_base, mh_head)
+            codes = {w["code"] for w in mh_blend["warnings"]}
+            self.assertIn("PHASE_BLEND_DETECTED", codes)
+            self.assertEqual(mh_blend["base"]["phases"]["method"], "frametime_transition")
+            self.assertGreater(mh_blend["base"]["phases"]["pre_3d"]["fps_mean"], 40.0)
+            self.assertLess(mh_blend["base"]["phases"]["steady_3d"]["fps_mean"], 1.5)
+
+            mh_clean = presentmon.compare_runs(mh_base, mh_head, auto_3d=True)
+            self.assertFalse(any(w["code"] == "PHASE_BLEND_DETECTED" for w in mh_clean["warnings"]))
+            self.assertTrue(mh_clean["window"]["auto_3d_applied"])
+            self.assertAlmostEqual(mh_clean["base"]["fps_mean"], 0.82, places=2)
+            self.assertAlmostEqual(mh_clean["head"]["fps_mean"], 1.0, places=2)
+            self.assertAlmostEqual(mh_clean["mangohud"]["delta"]["vram_used_mb_med"], -1024.0, places=1)
+            self.assertAlmostEqual(mh_clean["mangohud"]["delta"]["gpu_load_med_pct"], -3.0, places=1)
+
+            md = presentmon.format_compare_markdown(mh_clean, base_label="mh_base", head_label="mh_head")
+            self.assertIn("| MangoHud Telemetry | mh_base | mh_head | Delta |", md)
+            self.assertIn("| VRAM Used med |", md)
+            self.assertIn("_Window (auto_3d):", md)
+
+            # 3. MCP tool count stays 12 and supports auto_3d
+            self.assertEqual(len(mcp_server.TOOLS), 12)
+            mcp_res = mcp_server.dispatch_tool("larp_qa_compare_runs", {
+                "base_path": str(mh_base),
+                "head_path": str(mh_head),
+                "auto_3d": True,
+            })
+            self.assertTrue(mcp_res["ok"])
+            self.assertTrue(mcp_res["compare"]["window"]["auto_3d_applied"])
+
+            # 4. Dashboard GET /api/compare with from_s, to_s, auto_3d=1 + invalid bounds check
+            (bdir / "larp-seal.json").write_text(json.dumps({"tag": "b1"}), encoding="utf-8")
+            (hdir / "larp-seal.json").write_text(json.dumps({"tag": "h1"}), encoding="utf-8")
+            srv = dash_server.make_server(builds_root, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                url_auto = f"http://127.0.0.1:{port}/api/compare?base_build=b1&base_run=base_run&head_build=h1&head_run=head_run&auto_3d=1"
+                with urllib.request.urlopen(url_auto, timeout=5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(payload["ok"])
+                self.assertTrue(payload["compare"]["window"]["auto_3d_applied"])
+
+                url_win = f"http://127.0.0.1:{port}/api/compare?base_build=b1&base_run=base_run&head_build=h1&head_run=head_run&from_s=0&to_s=3.5"
+                with urllib.request.urlopen(url_win, timeout=5) as resp:
+                    payload_win = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(payload_win["ok"])
+                self.assertGreater(payload_win["compare"]["base"]["fps_mean"], 40.0)
+
+                bad_url = f"http://127.0.0.1:{port}/api/compare?base_build=b1&base_run=base_run&head_build=h1&head_run=head_run&from_s=5&to_s=2"
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_url, timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":
