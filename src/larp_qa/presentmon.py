@@ -1,4 +1,4 @@
-"""Standalone PresentMon 2.x CSV frame-pacing & before/after PR comparator.
+"""Standalone PresentMon 2.x & Linux MangoHud CSV frame-pacing & before/after PR comparator.
 
 Computes windowed FPS mean, 1% / 0.1% lows, FrameTime p50 / p90 / p99 / p999 / max,
 hitch stalls (>150 ms and >250 ms per minute), and CPU-busy vs GPU-busy split.
@@ -17,6 +17,30 @@ from typing import Any
 from larp_qa import log_metrics
 
 STALL_MS = (150.0, 250.0)
+
+_PRESENTMON_TIME_COLS = frozenset({
+    "CPUStartTimeInSeconds",
+    "TimeInSeconds",
+    "CPUStartTimeInMs",
+    "TimeInMs",
+    "CPUStartTime",
+})
+_MANGOHUD_META_REQUIRED = frozenset({"os", "cpu", "gpu", "ram"})
+_MANGOHUD_HINT_COLS = frozenset({
+    "frametime",
+    "cpu_load",
+    "gpu_load",
+    "cpu_temp",
+    "gpu_temp",
+    "gpu_core_clock",
+    "gpu_mem_clock",
+    "gpu_vram_used",
+    "gpu_power",
+    "ram_used",
+    "swap_used",
+    "process_rss",
+    "elapsed",
+})
 
 
 def _float_or_none(raw: str | None) -> float | None:
@@ -38,8 +62,102 @@ def _pick(row: dict[str, str], *names: str) -> float | None:
     return None
 
 
+def _next_nonempty_row(reader: Any) -> list[str] | None:
+    for row in reader:
+        if row and any(c.strip() for c in row):
+            return row
+    return None
+
+
+def _is_mangohud_meta_header(row: list[str]) -> bool:
+    norm = [c.strip().lower() for c in row if c.strip()]
+    norm_set = set(norm)
+    return (
+        len(norm) >= 4
+        and _MANGOHUD_META_REQUIRED.issubset(norm_set)
+        and "frametime" not in norm_set
+        and "fps" not in norm_set
+    )
+
+
+def _is_mangohud_data_header(headers: list[str]) -> bool:
+    stripped = [c.strip() for c in headers if c.strip()]
+    col_set = set(stripped)
+    if col_set & _PRESENTMON_TIME_COLS:
+        return False
+    if col_set & {"MsBetweenPresents", "msBetweenPresents"}:
+        return False
+    lower_set = {c.lower() for c in stripped}
+    if "frametime" in col_set:
+        return True
+    if "frametime" in lower_set and "FrameTime" not in col_set:
+        return True
+    return "fps" in lower_set and bool(lower_set & _MANGOHUD_HINT_COLS)
+
+
+def _read_csv_preamble(reader: Any) -> tuple[bool, dict[str, str], list[str]]:
+    """Inspect CSV preamble for MangoHud metadata block + telemetry column headers.
+
+    Returns `(is_mangohud, metadata, headers)`.
+    """
+    first = _next_nonempty_row(reader)
+    if first is None:
+        return False, {}, []
+
+    # MangoHud `log_versioning` may prepend a single version tag line (e.g. `v1`).
+    if len(first) == 1 and first[0].strip().lower().startswith("v") and first[0].strip()[1:].isdigit():
+        nxt = _next_nonempty_row(reader)
+        if nxt is None:
+            return False, {}, []
+        first = nxt
+
+    if _is_mangohud_meta_header(first):
+        meta_keys = [c.strip().lower() for c in first]
+        meta_vals = _next_nonempty_row(reader)
+        if meta_vals is None:
+            return True, {}, []
+        meta = {
+            meta_keys[i]: meta_vals[i].strip()
+            for i in range(min(len(meta_keys), len(meta_vals)))
+            if meta_keys[i]
+        }
+        hdr_row = _next_nonempty_row(reader)
+        if hdr_row is None:
+            return True, meta, []
+        return True, meta, [c.strip() for c in hdr_row]
+
+    headers = [c.strip() for c in first]
+    return _is_mangohud_data_header(headers), {}, headers
+
+
+def is_mangohud_csv(csv_path: str | Path) -> bool:
+    """Return True if `csv_path` has MangoHud metadata or telemetry headers."""
+    p = Path(csv_path)
+    if not p.is_file():
+        return False
+    try:
+        with p.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+            is_mh, _, headers = _read_csv_preamble(csv.reader(fh))
+            return is_mh and bool(headers)
+    except OSError:
+        return False
+
+
+def parse_mangohud_metadata(csv_path: str | Path) -> dict[str, str]:
+    """Extract MangoHud 2-line header metadata (`os`, `cpu`, `gpu`, ...) if present."""
+    p = Path(csv_path)
+    if not p.is_file():
+        return {}
+    try:
+        with p.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+            is_mh, meta, _ = _read_csv_preamble(csv.reader(fh))
+            return meta if is_mh else {}
+    except OSError:
+        return {}
+
+
 def find_presentmon_csv(run_or_csv: str | Path) -> Path:
-    """Resolve a PresentMon CSV path or a run directory containing `presentmon.csv`."""
+    """Resolve a PresentMon or MangoHud CSV path or a run directory containing one."""
     p = Path(run_or_csv)
     if p.is_file():
         return p
@@ -53,31 +171,117 @@ def find_presentmon_csv(run_or_csv: str | Path) -> Path:
         csvs = sorted(p.glob("*presentmon*.csv"))
         if csvs:
             return csvs[0]
-    raise FileNotFoundError(f"no PresentMon CSV found for {p}")
+        mh_direct = p / "mangohud.csv"
+        if mh_direct.is_file():
+            return mh_direct
+        mh_csvs = sorted(
+            c for c in p.glob("*mangohud*.csv")
+            if c.is_file() and not c.name.lower().endswith("_summary.csv")
+        )
+        if mh_csvs:
+            return mh_csvs[0]
+        for cand in sorted(p.glob("*.csv")):
+            if cand.is_file() and not cand.name.lower().endswith("_summary.csv") and is_mangohud_csv(cand):
+                return cand
+    raise FileNotFoundError(f"no PresentMon or MangoHud CSV found for {p}")
+
+
+def _load_mangohud_rows(reader: Any, headers: list[str]) -> list[dict[str, float | None]]:
+    """Parse MangoHud telemetry rows into normalized `{t, ft, cpu, gpu}` records."""
+    col_idx: dict[str, int] = {}
+    for idx, name in enumerate(headers):
+        key = name.lower()
+        if key and key not in col_idx:
+            col_idx[key] = idx
+
+    ft_key = "frametime" if "frametime" in col_idx else ("frame_time" if "frame_time" in col_idx else None)
+    has_fps = "fps" in col_idx
+    if ft_key is None and not has_fps:
+        return []
+    elapsed_idx = col_idx.get("elapsed")
+
+    samples: list[tuple[float, float | None]] = []
+    for raw_row in reader:
+        if not raw_row or not any(c.strip() for c in raw_row):
+            continue
+        if ft_key is not None:
+            i_ft = col_idx[ft_key]
+            ft = _float_or_none(raw_row[i_ft].strip() if i_ft < len(raw_row) else None)
+        else:
+            i_fps = col_idx["fps"]
+            fps_val = _float_or_none(raw_row[i_fps].strip() if i_fps < len(raw_row) else None)
+            ft = (1000.0 / fps_val) if (fps_val is not None and fps_val > 0.0) else None
+        if ft is None or ft <= 0.0:
+            continue
+
+        elapsed_val: float | None = None
+        if elapsed_idx is not None and elapsed_idx < len(raw_row):
+            elapsed_val = _float_or_none(raw_row[elapsed_idx].strip())
+        samples.append((ft, elapsed_val))
+
+    if not samples:
+        return []
+
+    use_elapsed = (
+        elapsed_idx is not None
+        and len(samples) >= 2
+        and all(e is not None for _, e in samples)
+    )
+    if use_elapsed:
+        es = [float(e) for _, e in samples if e is not None]
+        if all(b >= a for a, b in zip(es, es[1:])) and es[-1] > es[0]:
+            de = es[-1] - es[0]
+            dft_s = sum(ft for ft, _ in samples[:-1]) / 1000.0
+            if dft_s > 0.0:
+                ratio = de / dft_s
+                e_scale = 1e-9 if ratio >= 1e5 else (1e-3 if ratio >= 100.0 else 1.0)
+            else:
+                e_scale = 1e-9 if es[-1] > 1e5 else 1.0
+            return [{"t": e * e_scale, "ft": ft, "cpu": None, "gpu": None} for (ft, _), e in zip(samples, es)]
+
+    rows: list[dict[str, float | None]] = []
+    cum_s = 0.0
+    for ft, _ in samples:
+        rows.append({"t": cum_s, "ft": ft, "cpu": None, "gpu": None})
+        cum_s += ft / 1000.0
+    return rows
 
 
 def load_presentmon_csv(path: str | Path) -> list[dict[str, float | None]]:
-    """Parse a PresentMon 1.x / 2.x CSV into rows with `s` (sec), `ft`, `cpu`, `gpu` (ms)."""
+    """Parse a PresentMon 1.x / 2.x or MangoHud CSV into rows with `s` (sec), `ft`, `cpu`, `gpu` (ms)."""
     csv_path = find_presentmon_csv(path)
     rows: list[dict[str, float | None]] = []
     with csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
-        reader = csv.DictReader(fh)
-        cols = set(reader.fieldnames or ())
-        if cols & {"CPUStartTimeInSeconds", "TimeInSeconds"}:
-            t_scale = 1.0
-        elif cols & {"CPUStartTimeInMs", "TimeInMs", "CPUStartTime"}:
-            t_scale = 0.001
+        reader = csv.reader(fh)
+        is_mh, _, headers = _read_csv_preamble(reader)
+        if not headers:
+            return []
+        if is_mh:
+            rows = _load_mangohud_rows(reader, headers)
         else:
-            t_scale = 1.0
+            cols = set(headers)
+            if cols & {"CPUStartTimeInSeconds", "TimeInSeconds"}:
+                t_scale = 1.0
+            elif cols & {"CPUStartTimeInMs", "TimeInMs", "CPUStartTime"}:
+                t_scale = 0.001
+            else:
+                t_scale = 1.0
 
-        for raw in reader:
-            t_raw = _pick(raw, "CPUStartTimeInSeconds", "TimeInSeconds", "CPUStartTimeInMs", "TimeInMs", "CPUStartTime")
-            ft = _pick(raw, "FrameTime", "MsBetweenPresents", "msBetweenPresents")
-            if t_raw is None or ft is None or ft <= 0.0:
-                continue
-            cpu = _pick(raw, "CPUBusy", "MsCPUBusy", "msCPUBusy")
-            gpu = _pick(raw, "GPUBusy", "MsGPUBusy", "msGPUBusy")
-            rows.append({"t": t_raw * t_scale, "ft": ft, "cpu": cpu, "gpu": gpu})
+            for raw_row in reader:
+                if not raw_row or not any(c.strip() for c in raw_row):
+                    continue
+                raw = {
+                    headers[i]: raw_row[i].strip()
+                    for i in range(min(len(headers), len(raw_row)))
+                    if headers[i]
+                }
+                t_raw = _pick(raw, "CPUStartTimeInSeconds", "TimeInSeconds", "CPUStartTimeInMs", "TimeInMs", "CPUStartTime")
+                ft = _pick(raw, "FrameTime", "MsBetweenPresents", "msBetweenPresents")
+                if t_raw is None or ft is None or ft <= 0.0:
+                    continue
+                cpu = _pick(raw, "CPUBusy", "MsCPUBusy", "msCPUBusy")
+                gpu = _pick(raw, "GPUBusy", "MsGPUBusy", "msGPUBusy")
+                rows.append({"t": t_raw * t_scale, "ft": ft, "cpu": cpu, "gpu": gpu})
 
     if rows:
         t0 = float(rows[0]["t"] or 0.0)
@@ -207,19 +411,20 @@ def discover_scene_csvs(run_dir: str | Path) -> dict[str, Path]:
             data = json.loads(sum_file.read_text(encoding="utf-8"))
             for sc in data.get("scenes", []):
                 sname = str(sc.get("scene") or "").strip()
-                csv_name = str(sc.get("presentmon_csv") or "").strip()
+                csv_name = str(sc.get("presentmon_csv") or sc.get("mangohud_csv") or "").strip()
                 if sname and csv_name:
                     p = (rdir / csv_name).resolve()
                     if p.is_file() and p.is_relative_to(rdir.resolve()):
                         found[sname] = p
         except (OSError, json.JSONDecodeError):
             pass
-    for p in sorted(rdir.glob("*_presentmon.csv")):
-        if not p.is_file():
-            continue
-        sname = p.name[: -len("_presentmon.csv")]
-        if sname and sname not in found:
-            found[sname] = p
+    for suffix in ("_presentmon.csv", "_mangohud.csv"):
+        for p in sorted(rdir.glob(f"*{suffix}")):
+            if not p.is_file():
+                continue
+            sname = p.name[: -len(suffix)]
+            if sname and sname not in found:
+                found[sname] = p
     return found
 
 
@@ -277,7 +482,7 @@ def _infer_run_timestamp(path: Path) -> float | None:
                     except ValueError:
                         pass
     mtimes: list[float] = []
-    for pat in ("presentmon.csv", "play.log", "*/presentmon.csv", "logs/play.log"):
+    for pat in ("presentmon.csv", "mangohud.csv", "*mangohud*.csv", "*.csv", "play.log", "*/presentmon.csv", "logs/play.log"):
         for fp in path.glob(pat):
             try:
                 mtimes.append(fp.stat().st_mtime)
