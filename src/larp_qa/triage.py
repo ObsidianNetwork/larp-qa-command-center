@@ -51,17 +51,15 @@ def decode_dred_op(code: int) -> str:
 
 
 def triage_run(run_dir: str | Path) -> dict[str, Any]:
-    """Summarize crash/TDR status, DRED breadcrumb ops, and `telemetry.jsonl` stats for a LARP run."""
+    """Summarize crash/TDR status, DRED breadcrumb ops, and `telemetry.jsonl` stats for a LARP/MiniXS run or log."""
     rdir = Path(run_dir)
-    if not rdir.is_dir():
+    if not rdir.exists():
         raise FileNotFoundError(f"run_dir not found: {rdir}")
 
     crashes: list[str] = []
     dred_ops: list[dict[str, Any]] = []
-    play_log = rdir / "play.log"
-    if not play_log.is_file():
-        play_log = rdir / "logs" / "play.log"
-    if play_log.is_file():
+    play_log = log_metrics.find_play_log(rdir)
+    if play_log is not None and play_log.is_file():
         for ln in play_log.read_text(encoding="utf-8", errors="replace").splitlines():
             clean = _ANSI_RE.sub("", ln).strip()
             if _ADVISORY_LINE_RE.search(clean):
@@ -78,8 +76,8 @@ def triage_run(run_dir: str | Path) -> dict[str, Any]:
     vram_vals: list[float] = []
     shared_vals: list[float] = []
     dropped_sum = 0
-    telem_path = rdir / "telemetry.jsonl"
-    if telem_path.is_file():
+    telem_path = rdir / "telemetry.jsonl" if rdir.is_dir() else rdir.parent / "telemetry.jsonl"
+    if rdir.is_dir() and telem_path.is_file():
         for ln in telem_path.read_text(encoding="utf-8", errors="replace").splitlines():
             ln = ln.strip()
             if not ln:
@@ -100,7 +98,7 @@ def triage_run(run_dir: str | Path) -> dict[str, Any]:
                 dropped_sum += int(rec["dropped"])
 
     play_log_metrics = log_metrics.parse_play_log(rdir)
-    ops_meta = ops_summary.find_ops_summary(rdir)
+    ops_meta = ops_summary.find_ops_summary(rdir) if rdir.is_dir() else {"present": False}
     ok = len(crashes) == 0 and dropped_sum == 0
     return {
         "ok": ok,

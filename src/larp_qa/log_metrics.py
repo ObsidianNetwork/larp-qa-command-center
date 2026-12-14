@@ -40,6 +40,20 @@ _CARD_MEM_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PERIODIC_CARD_MEM_RE = re.compile(
+    r"video\s+memory\s+as\s+the\s+system\s+counts\s+it,\s+periodic:\s+"
+    r"the\s+card's\s+own:\s+budget\s+(?P<card_budget>\d+)\s+MB,\s+in\s+use\s+(?P<card_used>\d+)\s+MB[^;]*;\s*"
+    r"the\s+PC's\s+shared\s+with\s+the\s+card:\s+budget\s+(?P<shared_budget>\d+)\s+MB,\s+in\s+use\s+(?P<shared_used>\d+)\s+MB",
+    re.IGNORECASE,
+)
+
+_FRAME_RAM_RE = re.compile(r"\bRAM\s+(?P<ram_mb>\d+)\s+MB\b", re.IGNORECASE)
+_VERSION_HEADER_RE = re.compile(
+    r"^#\s*version=(?P<runtime>[A-Za-z0-9._-]+)\s+(?P<version>\S+)(?:\s+\((?P<commit>[0-9a-fA-F]+)\))?"
+    r"(?:\s+console=(?P<console>\S+))?(?:\s+build=(?P<build>\S+))?",
+    re.IGNORECASE,
+)
+
 _SHADOW_MEM_RE = re.compile(
     r"memory:\s+process\s+(?P<proc_mb>\d+)\s+MB\s+private\s+and\s+resident;\s+"
     r"host\s+copies\s+of\s+title\s+memory\s+(?P<copies_alive>\d+)\s+alive\s+(?P<copies_mb>\d+)\s+MB;\s+"
@@ -61,14 +75,19 @@ DEFAULT_3D_MIN_DRAWS = 100
 
 
 def find_play_log(run_or_log: str | Path) -> Path | None:
-    """Locate `play.log` inside a run directory or return the path directly if it is a file."""
+    """Locate a play log (`play.log`, `minixs-play-*.log`, or `session.log`) in a directory or return the file directly."""
     p = Path(run_or_log)
     if p.is_file():
         return p
     if p.is_dir():
-        for cand in (p / "play.log", p / "logs" / "play.log"):
+        for cand in (p / "play.log", p / "logs" / "play.log", p / "session.log", p / "logs" / "session.log"):
             if cand.is_file():
                 return cand
+        for parent in (p, p / "logs"):
+            if parent.is_dir():
+                matches = [f for f in parent.glob("minixs-play-*.log") if f.is_file()]
+                if matches:
+                    return max(matches, key=lambda f: (f.stat().st_mtime, f.name))
     return None
 
 
@@ -136,6 +155,8 @@ def parse_play_log(run_or_log: str | Path, *, min_3d_draws: int = DEFAULT_3D_MIN
 
     proc_vals: list[float] = []
     proc_3d_vals: list[float] = []
+    ram_vals: list[float] = []
+    ram_3d_vals: list[float] = []
     copies_mb_vals: list[float] = []
     copies_alive_vals: list[int] = []
     placed_vals: list[int] = []
@@ -143,6 +164,7 @@ def parse_play_log(run_or_log: str | Path, *, min_3d_draws: int = DEFAULT_3D_MIN
     inflight_vals: list[int] = []
     obj_wait_vals: list[int] = []
 
+    version_info: dict[str, str | None] | None = None
     pipeline_stats: dict[str, int] = {}
     diag_samples: dict[str, list[float]] = {}
     diag_line_count = 0
@@ -153,6 +175,17 @@ def parse_play_log(run_or_log: str | Path, *, min_3d_draws: int = DEFAULT_3D_MIN
         line = _ANSI_RE.sub("", raw).strip()
         if not line:
             continue
+        if version_info is None:
+            m_ver = _VERSION_HEADER_RE.match(line)
+            if m_ver:
+                version_info = {
+                    "runtime": m_ver.group("runtime"),
+                    "version": m_ver.group("version"),
+                    "commit": m_ver.group("commit"),
+                    "console": m_ver.group("console"),
+                    "build": m_ver.group("build"),
+                }
+                continue
         ts = _parse_ts(line)
         if ts is not None and first_ts is None:
             first_ts = ts
@@ -182,9 +215,15 @@ def parse_play_log(run_or_log: str | Path, *, min_3d_draws: int = DEFAULT_3D_MIN
                     boot_frames.append(rec)
                 else:
                     boot_frames.append(rec)
+            m_ram = _FRAME_RAM_RE.search(line)
+            if m_ram:
+                rm = float(m_ram.group("ram_mb"))
+                ram_vals.append(rm)
+                if in_3d:
+                    ram_3d_vals.append(rm)
             continue
 
-        m_c = _CARD_MEM_RE.search(line)
+        m_c = _CARD_MEM_RE.search(line) or _PERIODIC_CARD_MEM_RE.search(line)
         if m_c:
             cu = float(m_c.group("card_used"))
             cb = int(m_c.group("card_budget"))
@@ -226,9 +265,12 @@ def parse_play_log(run_or_log: str | Path, *, min_3d_draws: int = DEFAULT_3D_MIN
         if (first_ts is not None and first_3d_ts is not None)
         else None
     )
+    eff_proc_vals = proc_vals or ram_vals
+    eff_proc_3d_vals = proc_3d_vals or ram_3d_vals
     return {
         "present": True,
         "path": str(log_path),
+        "version_info": version_info,
         "samples": {
             "boot_frames": len(boot_frames),
             "steady_3d_frames": len(steady_frames),
@@ -260,9 +302,9 @@ def parse_play_log(run_or_log: str | Path, *, min_3d_draws: int = DEFAULT_3D_MIN
             "shared_3d_end_mb": round(steady_shared_vals[-1], 1) if steady_shared_vals else None,
             "shared_max_mb": round(max(all_shared), 1) if all_shared else None,
             "shared_creep_mb_per_min": _slope_mb_per_min(mem_3d_shared),
-            "process_med_mb": _med(proc_3d_vals or proc_vals, 1),
-            "process_max_mb": round(max(proc_vals), 1) if proc_vals else None,
-            "process_end_mb": round(proc_vals[-1], 1) if proc_vals else None,
+            "process_med_mb": _med(eff_proc_3d_vals or eff_proc_vals, 1),
+            "process_max_mb": round(max(eff_proc_vals), 1) if eff_proc_vals else None,
+            "process_end_mb": round(eff_proc_vals[-1], 1) if eff_proc_vals else None,
             "host_copies_alive_max": max(copies_alive_vals) if copies_alive_vals else None,
             "host_copies_mb_max": round(max(copies_mb_vals), 1) if copies_mb_vals else None,
             "placed_textures_max": max(placed_vals) if placed_vals else None,

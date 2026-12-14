@@ -49,20 +49,21 @@ def check_seal(
     checks["commit_sha"] = data.get("commit_sha")
 
     exe_path = Path(data.get("executable") or (sdir / "bin" / "larp.exe"))
+    exe_label = exe_path.name
     if not exe_path.is_file():
-        errors.append(f"missing larp.exe at {exe_path}")
+        errors.append(f"missing {exe_label} at {exe_path}")
     else:
         actual_sha = sha256_file(exe_path)
         checks["executable_sha256"] = actual_sha
         expected_sha = data.get("executable_sha256")
         if expected_sha and actual_sha != expected_sha:
-            errors.append(f"larp.exe SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
+            errors.append(f"{exe_label} SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
         mi_hits = exe_path.read_bytes().count(b"mi_malloc")
         checks["mi_malloc_imports"] = mi_hits
         if eff_policy == "forbid" and mi_hits > 0:
-            errors.append(f"larp.exe contains {mi_hits} mi_malloc references (policy=forbid)")
+            errors.append(f"{exe_label} contains {mi_hits} mi_malloc references (policy=forbid)")
         elif eff_policy == "require" and mi_hits == 0:
-            errors.append("larp.exe contains 0 mi_malloc references (policy=require)")
+            errors.append(f"{exe_label} contains 0 mi_malloc references (policy=require)")
 
     sr_dir = sdir / "bin" / "shader-replace"
     dxil_count = len(list(sr_dir.glob("*.dxil"))) if sr_dir.is_dir() else 0

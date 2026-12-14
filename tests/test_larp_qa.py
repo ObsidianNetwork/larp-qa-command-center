@@ -2298,6 +2298,64 @@ class TestLarpQaStandalone(unittest.TestCase):
                 self.assertIn("LARP_INPUT_SCRIPT=Z:", dry.stdout)
                 self.assertIn(f"--head-seal \"{h_seal_file}\"", dry.stdout)
 
+    def test_v044_minixs_play_log_periodic_mem_and_triage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "minixs_run"
+            run_dir.mkdir()
+            log_file = run_dir / "minixs-play-20261214-120000.log"
+            log_file.write_text(
+                "\n".join([
+                    "# version=MiniXS v2.2.0-rc.6 (5cdc5e8) console=series-x build=release switches: res=1080p",
+                    "2026-12-14T12:00:00Z INFO larp_gpu::host: 59.9 fps, 16.7 ms/frame (0.2 ms preparing: copies 0.0 ms 0.0 MB; 0.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 1 draws/frame; dropped per frame: 0 without a host pipeline (10 being made), 0 indirect executions; RAM 4200 MB (4.10 GiB), commit 7400 MB (7.23 GiB)",
+                    "2026-12-14T12:00:00Z INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 7181 MB, in use 1400 MB, 3718 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 15494 MB, in use 320 MB, 7875 MB could still be reserved, 0 MB reserved",
+                    "2026-12-14T12:00:10Z INFO larp_gpu::pipeline::make: pipelines: every queued one is made, the title gets its input made=500 loaded_with_blob=400 skipped_with_blob=90 created_without_blob=10 shader_cache_hits=95 shader_cache_misses=5 pipeline_queue_peak=250",
+                    "2026-12-14T12:01:00Z INFO larp_gpu::host: 30.0 fps, 33.3 ms/frame (5.5 ms preparing: copies 0.1 ms 0.2 MB; 0.5 ms on the GPU; 0.0 ms copying back 0.0 MB), 5500 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; RAM 8800 MB (8.59 GiB), commit 17500 MB (17.09 GiB)",
+                    "2026-12-14T12:01:00Z INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 6752 MB, in use 5400 MB, 3718 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 15494 MB, in use 880 MB, 7875 MB could still be reserved, 0 MB reserved",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(log_metrics.find_play_log(run_dir), log_file)
+            parsed = log_metrics.parse_play_log(run_dir)
+            self.assertTrue(parsed["present"])
+            self.assertEqual(parsed["version_info"]["runtime"], "MiniXS")
+            self.assertEqual(parsed["version_info"]["version"], "v2.2.0-rc.6")
+            self.assertEqual(parsed["version_info"]["commit"], "5cdc5e8")
+            self.assertEqual(parsed["samples"]["memory_samples"], 2)
+            self.assertEqual(parsed["memory"]["card_budget_mb"], 6752)
+            self.assertEqual(parsed["memory"]["card_3d_med_mb"], 5400.0)
+            self.assertEqual(parsed["memory"]["shared_3d_med_mb"], 880.0)
+            self.assertEqual(parsed["memory"]["process_med_mb"], 8800.0)
+            self.assertEqual(parsed["pipelines"]["made"], 500)
+
+            tri_dir = triage.triage_run(run_dir)
+            self.assertTrue(tri_dir["ok"])
+            self.assertEqual(tri_dir["play_log"]["version_info"]["runtime"], "MiniXS")
+            tri_file = triage.triage_run(log_file)
+            self.assertTrue(tri_file["ok"])
+            self.assertEqual(tri_file["play_log"]["memory"]["card_3d_med_mb"], 5400.0)
+
+            sess_dir = root / "session_run"
+            sess_dir.mkdir()
+            (sess_dir / "session.log").write_text(log_file.read_text(encoding="utf-8"), encoding="utf-8")
+            self.assertEqual(log_metrics.find_play_log(sess_dir), sess_dir / "session.log")
+
+            seal_dir = root / "minixs_seal"
+            seal_dir.mkdir()
+            fake_exe = seal_dir / "MiniXS.exe"
+            fake_exe.write_bytes(b"MZminixs")
+            (seal_dir / "larp-seal.json").write_text(
+                json.dumps({
+                    "tag": "minixs-v2.2.0",
+                    "commit_sha": "5cdc5e8",
+                    "executable": str(fake_exe),
+                    "executable_sha256": seal.sha256_file(fake_exe),
+                }),
+                encoding="utf-8",
+            )
+            self.assertTrue(seal.check_seal(seal_dir)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

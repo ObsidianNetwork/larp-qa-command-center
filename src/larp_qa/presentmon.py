@@ -730,7 +730,19 @@ def _infer_run_timestamp(path: Path) -> float | None:
                     except ValueError:
                         pass
     mtimes: list[float] = []
-    for pat in ("presentmon.csv", "mangohud.csv", "*mangohud*.csv", "*.csv", "play.log", "*/presentmon.csv", "logs/play.log"):
+    for pat in (
+        "presentmon.csv",
+        "mangohud.csv",
+        "*mangohud*.csv",
+        "*.csv",
+        "play.log",
+        "session.log",
+        "minixs-play-*.log",
+        "*/presentmon.csv",
+        "logs/play.log",
+        "logs/session.log",
+        "logs/minixs-play-*.log",
+    ):
         for fp in path.glob(pat):
             try:
                 mtimes.append(fp.stat().st_mtime)

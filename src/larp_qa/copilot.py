@@ -136,12 +136,16 @@ def _unwrap_int(val: Any) -> int:
 
 
 def find_running_larp(pid: int | None = None, *, exe_name: str = "larp.exe") -> dict[str, Any] | None:
-    """Locate a visible running `larp.exe` window/PID on Windows without stealing focus."""
+    """Locate a visible running `larp.exe` / `MiniXS.exe` window/PID on Windows without stealing focus."""
     if os.name != "nt":
         return None
+    candidates = [Path(exe_name).stem]
+    if exe_name.lower() == "larp.exe":
+        candidates.append("MiniXS")
+    names_ps = ", ".join(f"'{c}'" for c in candidates)
     ps_cmd = [
         "pwsh", "-NoProfile", "-Command",
-        f"Get-Process -Name '{Path(exe_name).stem}' -ErrorAction SilentlyContinue | "
+        f"Get-Process -Name {names_ps} -ErrorAction SilentlyContinue | "
         "Where-Object { [int64]$_.MainWindowHandle -ne 0 } | "
         "Select-Object Id, @{Name='MainWindowHandle';Expression={[int64]$_.MainWindowHandle}}, MainWindowTitle | ConvertTo-Json -Compress",
     ]

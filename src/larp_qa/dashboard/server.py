@@ -75,6 +75,7 @@ def _dir_sig(d: Path) -> int:
             "mangohud.csv",
             "telemetry.jsonl",
             "play.log",
+            "session.log",
             "copilot_summary.json",
             "batch_4scene_summary.json",
             "pass_manifest.json",
@@ -86,6 +87,7 @@ def _dir_sig(d: Path) -> int:
         files.extend(sorted(d.glob("*.csv")))
         files.extend(sorted(d.glob("passes-*/pass_manifest.json")))
         files.extend(sorted(d.glob("frame-*.png")))
+        files.extend(sorted(d.glob("minixs-play-*.log")))
     for p in files:
         if p.is_file():
             try:

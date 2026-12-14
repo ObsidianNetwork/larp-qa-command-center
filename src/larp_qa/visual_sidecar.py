@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from larp_qa import copilot, scrub, visual_gate
+from larp_qa import copilot, log_metrics, scrub, visual_gate
 
 DEFAULT_HOTKEY_LIVE = "Ctrl+Shift+F9"
 DEFAULT_HOTKEY_ABA = "F9"
@@ -409,8 +409,8 @@ def collect_provenance(
     run_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     rdir = Path(run_dir) if run_dir else None
-    if log_path is None and rdir is not None and (rdir / "play.log").is_file():
-        log_path = rdir / "play.log"
+    if log_path is None and rdir is not None:
+        log_path = log_metrics.find_play_log(rdir)
     if telemetry_path is None and rdir is not None and (rdir / "telemetry.jsonl").is_file():
         telemetry_path = rdir / "telemetry.jsonl"
 
